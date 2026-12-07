@@ -189,7 +189,7 @@ export default function AnimatedVideoReviewPage() {
         </Link>
         <h1 className="text-xl font-semibold text-foreground">{plan?.title || "Video animado"}</h1>
         <p className="text-sm text-muted">
-          {project.durationSeconds ?? "?"} s · {PRODUCT_LABEL[project.product] ?? project.product} · 3D animado · narrador
+          {plan?.narration ? `${Math.round(totalSeconds)} s` : "Duración según el guion"} · {PRODUCT_LABEL[project.product] ?? project.product} · 3D animado · narrador
           {plan ? ` (voz ${plan.voice})` : ""}
           {project.subtitles ? " · con subtítulos" : ""}
         </p>

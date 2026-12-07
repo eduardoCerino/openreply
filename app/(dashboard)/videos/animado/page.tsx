@@ -22,7 +22,6 @@ const PRODUCTS = [
   { id: "ninguno", label: "Ningún producto" },
 ] as const;
 
-const DURATION = { min: 15, max: 60, default: 30 };
 
 const EXAMPLE =
   "La Fatiga es un monstruito gris y pesado que se le sube a la espalda a Sofi cada vez que entra al gym; no la deja terminar ni una serie. Un día Sofi encuentra su bote de creatina Peach Perfect, se toma su scoop y en la siguiente serie la Fatiga sale volando. Termina con Sofi sonriendo y el bote en primer plano.\n\nNarrador: “¿Sientes que algo te jala para abajo en cada serie?”";
@@ -57,7 +56,6 @@ function rowStatus(row: AnimatedRow): { label: string; tone: string } {
 export default function AnimatedVideoPage() {
   const router = useRouter();
   const [script, setScript] = useState("");
-  const [duration, setDuration] = useState(DURATION.default);
   const [product, setProduct] = useState<(typeof PRODUCTS)[number]["id"]>("creatina");
   const [subtitles, setSubtitles] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -76,8 +74,6 @@ export default function AnimatedVideoPage() {
     };
   }, []);
 
-  const shots = `${Math.max(4, Math.round(duration / 4.5))} a ${Math.max(5, Math.round(duration / 2.5))}`;
-
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     setSubmitting(true);
@@ -85,7 +81,7 @@ export default function AnimatedVideoPage() {
     const response = await fetch("/api/videos/animated", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ script, durationSeconds: duration, product, subtitles }),
+      body: JSON.stringify({ script, product, subtitles }),
     });
     const payload = await response.json().catch(() => ({ success: false, error: "No se pudo crear el video" }));
     setSubmitting(false);
@@ -115,7 +111,8 @@ export default function AnimatedVideoPage() {
           <span className="text-sm font-medium text-foreground">Guion o historia</span>
           <span className="block text-xs text-muted">
             Cuenta la historia: quién tiene el problema, cómo se ve el villano, cómo llega el producto y cómo termina. Las líneas
-            entre comillas las dice el narrador tal cual; si no hay, la IA escribe la narración.
+            entre comillas las dice el narrador tal cual; si no hay, la IA escribe la narración. La duración sale sola del
+            guion: el video dura lo que dura su narración.
           </span>
           <textarea
             value={script}
@@ -128,20 +125,6 @@ export default function AnimatedVideoPage() {
         </label>
 
         <div className="grid gap-5 sm:grid-cols-2">
-          <label className="block space-y-1.5">
-            <span className="text-sm font-medium text-foreground">Duración (segundos)</span>
-            <input
-              type="number"
-              min={DURATION.min}
-              max={DURATION.max}
-              value={duration}
-              onChange={(event) => setDuration(Number(event.target.value) || DURATION.default)}
-              className={inputClass}
-            />
-            <span className="block text-xs text-muted">
-              Entre {shots} tomas de 2 a 6 s. Puede alargarse un poco si la narración lo necesita.
-            </span>
-          </label>
           <label className="block space-y-1.5">
             <span className="text-sm font-medium text-foreground">Producto</span>
             <select value={product} onChange={(event) => setProduct(event.target.value as typeof product)} className={inputClass}>
@@ -192,7 +175,8 @@ export default function AnimatedVideoPage() {
                   <Link href={`/videos/animado/${row.id}`} className="flex flex-wrap items-center justify-between gap-2 py-3 hover:opacity-80">
                     <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.idea}</span>
                     <span className="text-xs text-muted">
-                      {row.durationSeconds ?? "?"} s · {PRODUCTS.find((item) => item.id === row.product)?.label ?? row.product} ·{" "}
+                      {row.durationSeconds ? `${row.durationSeconds} s · ` : ""}
+                      {PRODUCTS.find((item) => item.id === row.product)?.label ?? row.product} ·{" "}
                       {new Date(row.createdAt).toLocaleDateString("es-MX")}
                     </span>
                     <span className={`text-xs font-medium ${status.tone}`}>{status.label}</span>

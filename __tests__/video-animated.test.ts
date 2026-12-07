@@ -6,7 +6,6 @@ import {
   buildShotFramePrompt,
   normalizeAnimatedPlan,
   shotCharacters,
-  shotRange,
   buildNarrationTimeline,
   clipDuration,
   type AnimatedPlan,
@@ -41,14 +40,6 @@ const plan: AnimatedPlan = {
     },
   ],
 };
-
-describe("shotRange", () => {
-  it("asks for shots of roughly 2.5 to 4.5 seconds", () => {
-    expect(shotRange(30)).toEqual({ min: 7, max: 12 });
-    expect(shotRange(15)).toEqual({ min: 4, max: 6 });
-    expect(shotRange(60)).toEqual({ min: 13, max: 24 });
-  });
-});
 
 describe("normalizeAnimatedPlan", () => {
   it("drops unknown characters, clamps seconds and removes the tub without a product", () => {

@@ -38,7 +38,8 @@ import { toSpoken } from "@/lib/video/script";
 
 export const ANIMATED_PRODUCTS = ["creatina", "inositol", "ninguno"] as const;
 export type AnimatedProduct = (typeof ANIMATED_PRODUCTS)[number];
-export const ANIMATED_DURATION = { min: 15, max: 60, default: 30 } as const;
+/** The script sets the length; these only bound the shot list. */
+export const SHOT_COUNT = { min: 4, max: 24 } as const;
 export const SHOT_SECONDS = { min: 2, max: 6 } as const;
 /** Grok renders 1 to 15 s; a clip is never shorter than this. */
 export const CLIP_SECONDS_RANGE = { min: 2, max: 15 } as const;
@@ -97,14 +98,6 @@ export interface AnimatedPlan {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/** Shot count range for a duration: shots of roughly 2.5 to 4.5 seconds. */
-export function shotRange(durationSeconds: number): { min: number; max: number } {
-  return {
-    min: Math.max(4, Math.round(durationSeconds / 4.5)),
-    max: Math.max(5, Math.round(durationSeconds / 2.5)),
-  };
 }
 
 const PLAN_SCHEMA = (range: { min: number; max: number }) => ({
@@ -182,27 +175,23 @@ Story rules:
 
 Narration rules:
 - In Mexican Spanish, as one narrator. If the script has quoted lines or narration, use them word for word, in order, spread over the shots; otherwise write it from the script.
-- About 2.3 words per second of the total duration, split so each shot's line fits its seconds. A shot may have no narration.
+- The script sets the length: tell exactly the story it tells, without padding or cutting it short. Split the narration so each shot's line fits its seconds at about 2.5 words per second; a shot may have no narration (2-3 s). The video ends up as long as its narration.
 - Health copy: structure/function wording only ("apoya tu energía", "te ayuda a…"). No cures, no medical promises, no numbers or results the script does not state, no before/after body changes.
-- Say the brand as "Peach Perfect".
-
-The seconds of all shots add up to the requested duration.`;
+- Say the brand as "Peach Perfect".`;
 
 /** Plans an animated video: characters and the shot list with narration. */
 export async function planAnimatedVideo(input: {
   script: string;
-  durationSeconds: number;
   product: string;
   model?: string;
 }): Promise<AnimatedPlan> {
-  const range = shotRange(input.durationSeconds);
   const { value } = await generateStructured<AnimatedPlan>({
     name: "animated_video_plan",
-    schema: PLAN_SCHEMA(range),
+    schema: PLAN_SCHEMA(SHOT_COUNT),
     instructions: PLAN_INSTRUCTIONS,
     model: input.model ?? DEFAULT_VIDEO_TEXT_MODEL,
     input: [
-      `Total duration: ${input.durationSeconds} seconds, vertical 9:16, ${range.min} to ${range.max} shots.`,
+      "Vertical 9:16. As many shots as the story needs.",
       `Product: ${PRODUCT_NAMES[input.product] ?? "none: no supplement tub appears in any shot"}.`,
       "",
       "SCRIPT:",
@@ -518,6 +507,8 @@ async function generateNarration(projectId: string, plan: AnimatedPlan): Promise
       directPlan: next as unknown as Prisma.InputJsonValue,
       narrationAudio: audio ? new Uint8Array(audio) : null,
       narrationMimeType: audio ? "audio/mpeg" : null,
+      // The length comes from the narration, not from the form.
+      durationSeconds: Math.round(narration.seconds.reduce((sum, value) => sum + value, 0)),
     },
   });
   return next;
@@ -575,7 +566,6 @@ export async function runAnimatedVideo(projectId: string): Promise<AnimatedRunRe
     if (!plan?.shots?.length) {
       plan = await planAnimatedVideo({
         script: project.directScript,
-        durationSeconds: project.durationSeconds ?? ANIMATED_DURATION.default,
         product: project.product,
         model: project.model ?? undefined,
       });

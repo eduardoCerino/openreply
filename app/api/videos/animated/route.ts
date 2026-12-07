@@ -3,19 +3,13 @@ import { z } from "zod";
 import { prisma } from "@/lib/db/client";
 import { requireBlogAdmin } from "@/lib/blog/access";
 import { DEFAULT_VIDEO_TEXT_MODEL } from "@/lib/video/constants";
-import { ANIMATED_DURATION, ANIMATED_PRODUCTS, CHARACTER_POSITION, SHOT_POSITION } from "@/lib/video/animated";
+import { ANIMATED_PRODUCTS, CHARACTER_POSITION, SHOT_POSITION } from "@/lib/video/animated";
 import { enqueueAnimatedJob } from "@/lib/video/jobs";
 
 export const runtime = "nodejs";
 
 const createSchema = z.object({
   script: z.string().trim().min(20, "Escribe el guion o la historia").max(12000),
-  durationSeconds: z.coerce
-    .number()
-    .int()
-    .min(ANIMATED_DURATION.min, `Mínimo ${ANIMATED_DURATION.min} segundos`)
-    .max(ANIMATED_DURATION.max, `Máximo ${ANIMATED_DURATION.max} segundos`)
-    .default(ANIMATED_DURATION.default),
   product: z.enum(ANIMATED_PRODUCTS).default("creatina"),
   subtitles: z.boolean().default(true),
 });
@@ -57,7 +51,7 @@ export async function POST(request: NextRequest) {
   if (missing.length) {
     return NextResponse.json({ success: false, error: `Falta ${missing.join(", ")} (en Vercel y en el worker)` }, { status: 400 });
   }
-  const { script, durationSeconds, product, subtitles } = parsed.data;
+  const { script, product, subtitles } = parsed.data;
   if (product !== "ninguno") {
     const tub = await prisma.videoReference.findFirst({ where: { product, kind: "producto" }, select: { id: true } });
     if (!tub) {
@@ -78,7 +72,7 @@ export async function POST(request: NextRequest) {
       product,
       channel: "organico",
       directScript: script,
-      durationSeconds,
+      // Set once the narration is recorded: the script decides the length.
       subtitles,
       model: DEFAULT_VIDEO_TEXT_MODEL,
       createdById: context.userId,
