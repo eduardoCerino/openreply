@@ -11,7 +11,7 @@ type RouteProps = { params: Promise<{ id: string }> };
 
 /**
  * Writes the Reel caption and hashtags with AI from what the video says.
- * Direct videos keep it in their plan so the publish panel shows it again;
+ * Direct and animated videos keep it in their plan so the publish panel shows it again;
  * the reviewer can still edit it before publishing.
  */
 export async function POST(_request: NextRequest, ctx: RouteProps) {
@@ -24,14 +24,14 @@ export async function POST(_request: NextRequest, ctx: RouteProps) {
   const project = await prisma.videoProject.findUnique({ where: { id } });
   if (!project) return NextResponse.json({ success: false, error: "Not found" }, { status: 404 });
 
-  const script =
-    project.mode === "directo"
-      ? project.directScript
-      : (() => {
-          const value = project.script as VideoScript | null;
-          if (!value?.scenes) return null;
-          return [value.hook, ...value.scenes.map((scene) => scene.voiceover), value.cta].filter(Boolean).join("\n");
-        })();
+  const handWritten = project.mode === "directo" || project.mode === "animado";
+  const script = handWritten
+    ? project.directScript
+    : (() => {
+        const value = project.script as VideoScript | null;
+        if (!value?.scenes) return null;
+        return [value.hook, ...value.scenes.map((scene) => scene.voiceover), value.cta].filter(Boolean).join("\n");
+      })();
   if (!script?.trim()) {
     return NextResponse.json({ success: false, error: "El video no tiene guion" }, { status: 409 });
   }
@@ -43,7 +43,7 @@ export async function POST(_request: NextRequest, ctx: RouteProps) {
       product: project.product,
       model: project.model,
     });
-    if (project.mode === "directo" && project.directPlan) {
+    if (handWritten && project.directPlan) {
       const plan = project.directPlan as Record<string, unknown>;
       await prisma.videoProject.update({
         where: { id },

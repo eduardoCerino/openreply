@@ -298,6 +298,18 @@ En **Videos → Video directo** (`/videos/directo`) pegas un guion ya escrito y 
 - **Subtítulos** (casilla en el formulario, activada por defecto; `VideoProject.subtitles`): se ponen en edición, no los genera la IA de video. Al unir el video, el worker saca el audio, lo transcribe con `whisper-1` (tiempos por palabra; OpenAI lo mantiene hasta el 26 de febrero de 2027) usando el diálogo del guion como guía, y los agrupa en frases de hasta 3 palabras. Luego ffmpeg los dibuja desde un archivo `.ass`: Montserrat en negrita, blanco con borde negro, en el tercio inferior por encima de los botones de Reels (`lib/video/subtitles.ts`). La marca siempre se escribe Peach Perfect. **Volver a unir** rehace el video y sus subtítulos. Los videos con guion también llevan subtítulos.
 - **Variables:** `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY` y `BLOB_READ_WRITE_TOKEN`, más ffmpeg y la fuente Montserrat en el worker (viene en `fonts/`; Debian bookworm no tiene el paquete).
 
+## Video animado (historia 3D con narrador)
+
+`/videos/animado`: el estilo de los anuncios animados de suplementos que se hicieron virales (TikTok y Reels, finales de 2026). Es una mini historia 3D tipo película familiar: el problema es un personaje con cara (un villano), hay tomas cortas con cambios de cámara, el bote real llega como héroe a mitad del video y un narrador cuenta la historia. Solo se le da el guion o la historia, la duración (15 a 60 s) y el producto. Código en `lib/video/animated.ts`, el proyecto usa `mode = "animado"` y su plan vive en `directPlan`.
+
+1. **Plan** (texto, Structured Outputs): de 1 a 3 personajes, cada uno con su diseño visual en inglés, y de 4 a 24 tomas de 2 a 6 s. Cada toma lleva su narración en español de México, la imagen inicial, la acción y el movimiento de cámara. Las líneas entre comillas del guion se usan tal cual. La salud se dice con frases de estructura y función, sin curas ni antes y después.
+2. **Personajes**: una imagen de cuerpo entero por personaje (`VideoFrame.position = "personaje"`). **Pausa** hasta "Aprobar personajes" (`imageApprovedAt`).
+3. **Tomas (storyboard)**: la imagen inicial de cada toma (`position = "inicio"`), con los diseños de sus personajes y la foto del bote como referencias, más el texto exacto de la etiqueta. El bote es siempre un objeto real: nunca tiene cara ni habla. **Pausa** hasta "Aprobar y animar" (`storyboardApprovedAt`).
+4. **Narración y clips** (3 a la vez): la narración de cada toma se genera con `gpt-4o-mini-tts` (voz `marin` o `cedar`, acento mexicano, `toSpoken` para la marca). Esa narración fija la duración de la toma: la planeada o la de la voz más 0.4 s, en segundos enteros y con un máximo de 10. Luego Grok anima la imagen con solo sonido ambiente, sin voces ni texto. El audio y los segundos se guardan en `VideoClip.audio`/`seconds`.
+5. **Edición** (`renderVideo`): cada toma se corta a su duración exacta. Las de 4 s o más hacen un acercamiento de 1.2x a la mitad, como un segundo plano. La narración va encima del ambiente de Grok al 30 %. Luego se unen las tomas con cortes secos. Los subtítulos salen de transcribir cada narración por separado, con el audio limpio, y moviendo los tiempos al inicio de su toma.
+
+Se puede rehacer un personaje (se rehacen todas las tomas y hay que aprobar otra vez), la imagen de una toma (también su clip), un clip (conserva la narración) o la historia completa. Publicar y el caption con IA funcionan igual que en el video directo. Nunca se nombra a Pixar ni a Disney en los prompts ni en el copy: el estilo se describe como "stylised 3D animated feature-film look".
+
 ## Pendiente (siguientes fases)
 
 1. Texto en pantalla (`onScreenText`) quemado en el video.

@@ -431,6 +431,21 @@ export default function VideosPage() {
         </Link>
       </section>
 
+      <section className="panel flex flex-wrap items-center justify-between gap-3 rounded p-4 sm:px-6">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-foreground">Video animado</h2>
+          <p className="mt-1 text-sm text-muted">
+            Una mini historia en 3D tipo película: villano con cara, tomas cortas, el bote como héroe y un narrador.
+          </p>
+        </div>
+        <Link
+          href="/videos/animado"
+          className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground hover:bg-surface-hover"
+        >
+          Crear video animado
+        </Link>
+      </section>
+
       <ReferencesSummary />
 
       <section className="panel rounded p-4 sm:p-6">

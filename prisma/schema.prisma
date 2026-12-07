@@ -614,7 +614,9 @@ model VideoProject {
   createdById String?
   // "guion": the scripted 11-scene flow. "directo": a script and a context
   // written by hand (/videos/directo), rendered as one take split into
-  // segments of up to 15 s (lib/video/direct.ts).
+  // segments of up to 15 s (lib/video/direct.ts). "animado": a 3D animated
+  // story with characters, short shots and a narrator (lib/video/animated.ts);
+  // its plan also lives in directPlan.
   mode           String  @default("guion")
   directScript   String?
   directContext  String?
@@ -630,6 +632,9 @@ model VideoProject {
   // Burn subtitles into the final video, transcribed from its audio
   // (lib/video/subtitles.ts). The video model itself never writes text.
   subtitles      Boolean @default(true)
+  // Animated videos (mode "animado", lib/video/animated.ts) stop twice: after
+  // the character designs (imageApprovedAt) and after the storyboard images.
+  storyboardApprovedAt DateTime?
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
   frames      VideoFrame[]
@@ -699,6 +704,10 @@ model VideoClip {
   status       VideoClipStatus @default(PENDING)
   prompt       String?
   predictionId String?
+  // Animated videos: the shot's narration (TTS) and the shot length it sets.
+  audio         Bytes?
+  audioMimeType String?
+  seconds       Float?
   data         Bytes?
   mimeType     String?
   error        String?

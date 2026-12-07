@@ -2,6 +2,7 @@ import { Queue, Worker, type Job } from "bullmq";
 import { getRedisConnection } from "@/lib/queue/client";
 import { generateClip, generatePendingClips } from "@/lib/video/clips";
 import { generateFrame, generatePendingFrames } from "@/lib/video/frames";
+import { runAnimatedVideo } from "@/lib/video/animated";
 import { runDirectVideo } from "@/lib/video/direct";
 import { publishVideo } from "@/lib/video/publish";
 import { renderVideo } from "@/lib/video/render";
@@ -20,6 +21,7 @@ export const CLIP_JOB = "video-clip";
 export const RENDER_JOB = "video-render";
 export const PUBLISH_JOB = "video-publish";
 export const DIRECT_JOB = "video-direct";
+export const ANIMATED_JOB = "video-animated";
 
 export type VideoJob =
   | { kind: typeof SCRIPT_JOB; projectId: string; revision: number }
@@ -29,7 +31,8 @@ export type VideoJob =
   | { kind: typeof CLIP_JOB; clipId: string }
   | { kind: typeof RENDER_JOB; projectId: string }
   | { kind: typeof PUBLISH_JOB; publicationId: string }
-  | { kind: typeof DIRECT_JOB; projectId: string };
+  | { kind: typeof DIRECT_JOB; projectId: string }
+  | { kind: typeof ANIMATED_JOB; projectId: string };
 
 let videoQueue: Queue<VideoJob> | null = null;
 
@@ -91,6 +94,14 @@ export async function enqueueDirectJob(projectId: string) {
   return getVideoQueue().add(DIRECT_JOB, { kind: DIRECT_JOB, projectId }, { jobId: `${DIRECT_JOB}_${projectId}_${Date.now()}` });
 }
 
+export async function enqueueAnimatedJob(projectId: string) {
+  return getVideoQueue().add(
+    ANIMATED_JOB,
+    { kind: ANIMATED_JOB, projectId },
+    { jobId: `${ANIMATED_JOB}_${projectId}_${Date.now()}` }
+  );
+}
+
 async function processVideoJob(job: Job<VideoJob>) {
   const startedAt = Date.now();
   console.log(`[Video Worker] ${job.name} ${job.id} started`);
@@ -139,6 +150,13 @@ async function processVideoJob(job: Job<VideoJob>) {
     }
     case DIRECT_JOB: {
       const result = await runDirectVideo(job.data.projectId);
+      console.log(
+        `[Video Worker] ${job.name} ${job.id} finished in ${Math.round((Date.now() - startedAt) / 1000)}s: ${result}`
+      );
+      return result;
+    }
+    case ANIMATED_JOB: {
+      const result = await runAnimatedVideo(job.data.projectId);
       console.log(
         `[Video Worker] ${job.name} ${job.id} finished in ${Math.round((Date.now() - startedAt) / 1000)}s: ${result}`
       );

@@ -256,3 +256,40 @@ export async function transcribeWords({
   );
   return (result.words ?? []).filter((word) => word.word.trim() && word.end > word.start);
 }
+
+/**
+ * Text-to-speech (gpt-4o-mini-tts): one narrator voice for animated videos,
+ * the same voice and delivery on every shot. Returns MP3.
+ */
+export async function synthesizeSpeech({
+  text,
+  voice,
+  instructions,
+}: {
+  text: string;
+  voice: string;
+  /** How to speak: accent, tone, pace (not supported by tts-1). */
+  instructions?: string;
+}): Promise<Uint8Array> {
+  return withRetry(
+    "OpenAI speech",
+    async () => {
+      const response = await fetch(`${OPENAI_BASE}/audio/speech`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey()}` },
+        body: JSON.stringify({ model: "gpt-4o-mini-tts", voice, input: text, instructions, response_format: "mp3" }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new HttpError(
+          `OpenAI /audio/speech ${response.status}: ${data?.error?.message ?? response.statusText}`,
+          response.status,
+          parseRetryAfter(response.headers.get("retry-after"))
+        );
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    },
+    { attempts: 3, baseDelayMs: 3000 }
+  );
+}

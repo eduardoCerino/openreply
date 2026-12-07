@@ -23,6 +23,7 @@ const navItems = [
   { label: "Videos", href: "/videos" },
   // Store-specific page with Spanish copy, outside the translation catalog.
   { label: "Video directo", href: "/videos/directo", untranslated: true },
+  { label: "Video animado", href: "/videos/animado", untranslated: true },
   { label: "Fotos de referencia", href: "/videos/referencias", untranslated: true },
   { label: "Settings", href: "/settings" },
   { label: "API & MCP", href: "/integrations" },

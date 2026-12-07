@@ -18,7 +18,7 @@ export async function GET(_request: NextRequest, ctx: RouteProps) {
         orderBy: [{ sceneIndex: "asc" }, { position: "desc" }],
       },
       clips: {
-        select: { id: true, sceneIndex: true, status: true, error: true, updatedAt: true },
+        select: { id: true, sceneIndex: true, status: true, seconds: true, error: true, updatedAt: true },
         orderBy: { sceneIndex: "asc" },
       },
       render: { select: { status: true, videoUrl: true, sizeBytes: true, error: true, updatedAt: true } },
