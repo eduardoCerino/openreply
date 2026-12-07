@@ -27,6 +27,7 @@ interface Plan {
     productVisible: boolean;
     seconds: number;
   }>;
+  narration?: { duration: number; seconds: number[] };
   caption?: string;
   hashtags?: string[];
 }
@@ -41,6 +42,7 @@ interface AnimatedProject extends PublishProject {
   error: string | null;
   imageApprovedAt: string | null;
   storyboardApprovedAt: string | null;
+  updatedAt: string;
   frames?: Array<{ id: string; sceneIndex: number; position: string; status: RowStatus; error: string | null; updatedAt: string }>;
   clips?: Array<{ id: string; sceneIndex: number; status: RowStatus; seconds: number | null; error: string | null; updatedAt: string }>;
 }
@@ -155,7 +157,9 @@ export default function AnimatedVideoReviewPage() {
   const waiting = waitingOn(project);
   const running = !project.error && project.render?.status !== "READY" && !waiting;
   const locked = busy || running || published;
-  const totalSeconds = shots.reduce((total, shot, index) => total + (clips.find((clip) => clip.sceneIndex === index)?.seconds ?? shot.seconds), 0);
+  const timeline = plan?.narration?.seconds;
+  const shotLength = (index: number) => timeline?.[index] ?? shots[index]?.seconds ?? 0;
+  const totalSeconds = shots.reduce((total, _, index) => total + shotLength(index), 0);
 
   const step = project.error
     ? "Se detuvo. Revisa el error y reintenta."
@@ -169,7 +173,9 @@ export default function AnimatedVideoReviewPage() {
           ? waiting === "tomas"
             ? "Revisa las tomas. Rehaz la imagen que no te guste y aprueba para animar el video."
             : `Creando las imágenes de las tomas (${shotImagesReady}/${shots.length})…`
-          : clipsReady < shots.length
+          : !plan.narration
+            ? "Grabando la narración y acomodando los cortes de las tomas…"
+            : clipsReady < shots.length
             ? `Animando las tomas y grabando la narración (${clipsReady}/${shots.length})…`
             : project.render?.status !== "READY"
               ? "Editando: cortes, narración" + (project.subtitles ? " y subtítulos…" : "…")
@@ -297,6 +303,50 @@ export default function AnimatedVideoReviewPage() {
         )}
       </section>
 
+      {project.storyboardApprovedAt && (
+        <section className="panel space-y-3 rounded-lg p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-foreground">Narración</h2>
+            {plan?.narration && (
+              <button
+                type="button"
+                onClick={() =>
+                  rerun(
+                    { action: "regenerate-narration" },
+                    "¿Grabar la narración otra vez? Los clips se conservan; los cortes se acomodan a la nueva voz."
+                  )
+                }
+                disabled={locked}
+                className={linkButton}
+              >
+                Rehacer narración
+              </button>
+            )}
+          </div>
+          {plan?.narration ? (
+            plan.narration.duration > 0 && shots.some((shot) => shot.narration) ? (
+              <>
+                <audio
+                  key={project.updatedAt}
+                  src={`/api/videos/animated/${project.id}/narration?v=${encodeURIComponent(project.updatedAt)}`}
+                  controls
+                  preload="none"
+                  className="w-full max-w-md"
+                />
+                <p className="text-xs text-muted">
+                  Una sola voz de corrido ({plan.narration.duration.toFixed(1)} s). Cada toma corta donde empieza su frase, así que
+                  la voz nunca se detiene.
+                </p>
+              </>
+            ) : (
+              <p className="text-sm text-muted">Este video no tiene narración.</p>
+            )
+          ) : (
+            <p className="text-sm text-muted">Se graba al aprobar las tomas.</p>
+          )}
+        </section>
+      )}
+
       {project.imageApprovedAt && (
         <section className="panel space-y-3 rounded-lg p-4">
           <h2 className="text-base font-semibold text-foreground">
@@ -309,7 +359,7 @@ export default function AnimatedVideoReviewPage() {
               return (
                 <div key={index} className="space-y-2">
                   <p className="text-xs font-semibold uppercase text-muted">
-                    Toma {index + 1} · {clip?.seconds ?? shot.seconds} s
+                    Toma {index + 1} · {Number(shotLength(index).toFixed(1))} s
                   </p>
                   {clip?.status === "READY" ? (
                     <video

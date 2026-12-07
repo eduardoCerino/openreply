@@ -14,9 +14,10 @@ import { buildAss, expectedSpeech, groupCaptions } from "@/lib/video/subtitles";
 // public video_url, and a Vercel function cannot serve a file over 4.5 MB.
 // With project.subtitles on, the joined video is transcribed (whisper-1, word
 // timings) and re-encoded with the captions burned in (lib/video/subtitles.ts).
-// Animated videos (lib/video/animated.ts) first cut each shot to its length,
-// with a punch-in halfway through longer shots, and lay the narrator over the
-// clip's ambient sound; their subtitles come from the clean narration.
+// Animated videos (lib/video/animated.ts) cut each shot to its length on the
+// narration timeline, with a punch-in halfway through longer shots, join them
+// and lay the one continuous narration over the clips' ambient sound; their
+// subtitles come from the narration's own word timings.
 
 /**
  * Seconds of each clip, in order: the 5-second scenes of a scripted video, or
@@ -111,18 +112,12 @@ export const PUNCH_IN_MIN_SECONDS = 4;
 export const AMBIENT_VOLUME = 0.3;
 
 /**
- * One animated shot, cut to its exact length: the clip (frozen on its last
- * frame if it runs short), a 1.2x punch-in for the second half of longer
- * shots, and the narration over the clip's ambient sound. Without narration
- * the second input is a silent track (lavfi anullsrc).
+ * One animated shot, cut to its exact length on the narration timeline: the
+ * clip (frozen on its last frame if it runs short), with a 1.2x punch-in for
+ * the second half of longer shots, and its ambient sound turned down for the
+ * narrator (a silent track, lavfi anullsrc, when the clip has none).
  */
-export function buildShotArgs(input: {
-  video: string;
-  narration: string | null;
-  seconds: number;
-  ambient: boolean;
-  output: string;
-}): string[] {
+export function buildShotArgs(input: { video: string; seconds: number; ambient: boolean; output: string }): string[] {
   const seconds = input.seconds;
   const half = Math.round((seconds / 2) * 100) / 100;
   const base =
@@ -133,16 +128,14 @@ export function buildShotArgs(input: {
       ? `${base},split[wide][close];[wide]trim=duration=${half},setpts=PTS-STARTPTS[w];` +
         `[close]trim=start=${half},setpts=PTS-STARTPTS,scale=864:1536,crop=720:1280,setsar=1[c];[w][c]concat=n=2:v=1:a=0[v]`
       : `${base}[v]`;
-  const voice = `[1:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration=${seconds}`;
-  const audio = input.ambient
-    ? `[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=${AMBIENT_VOLUME},apad,atrim=duration=${seconds}[amb];` +
-      `${voice}[voz];[amb][voz]amix=inputs=2:duration=first:normalize=0[a]`
-    : `${voice}[a]`;
+  const audio = `[${input.ambient ? "0" : "1"}:a]aresample=48000,aformat=channel_layouts=stereo${
+    input.ambient ? `,volume=${AMBIENT_VOLUME}` : ""
+  },apad,atrim=duration=${seconds}[a]`;
   return [
     "-y",
     "-i",
     input.video,
-    ...(input.narration ? ["-i", input.narration] : ["-f", "lavfi", "-t", String(seconds), "-i", "anullsrc=r=48000:cl=stereo"]),
+    ...(input.ambient ? [] : ["-f", "lavfi", "-t", String(seconds), "-i", "anullsrc=r=48000:cl=stereo"]),
     "-filter_complex",
     `${video};${audio}`,
     "-map",
@@ -167,11 +160,32 @@ export function buildShotArgs(input: {
   ];
 }
 
-/** Moves each shot's word timings to where the shot starts in the final video. */
-export function offsetWords(shots: Array<{ words: TranscribedWord[]; start: number }>): TranscribedWord[] {
-  return shots.flatMap((shot) =>
-    shot.words.map((word) => ({ word: word.word, start: word.start + shot.start, end: word.end + shot.start }))
-  );
+/** Lays the continuous narration over the joined shots (their ambient sound stays under it). */
+export function buildNarrationMixArgs(video: string, narration: string, output: string): string[] {
+  return [
+    "-y",
+    "-i",
+    video,
+    "-i",
+    narration,
+    "-filter_complex",
+    "[1:a]aresample=48000,aformat=channel_layouts=stereo,apad[voz];[0:a][voz]amix=inputs=2:duration=first:normalize=0[a]",
+    "-map",
+    "0:v",
+    "-map",
+    "[a]",
+    "-c:v",
+    "copy",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ar",
+    "48000",
+    "-movflags",
+    "+faststart",
+    output,
+  ];
 }
 
 function hasAudioStream(file: string): Promise<boolean> {
@@ -188,54 +202,34 @@ function hasAudioStream(file: string): Promise<boolean> {
   });
 }
 
-interface AnimatedClip {
-  sceneIndex: number;
-  data: Uint8Array | null;
-  audio: Uint8Array | null;
-  seconds: number | null;
-}
-
 /**
- * Builds every animated shot and joins them. Returns the joined file, its
- * length and the narration's word timings for the subtitles.
+ * Builds every animated shot on the narration timeline, joins them and lays
+ * the narration over them. Returns the file and its length.
  */
 async function renderAnimatedShots(
   dir: string,
-  clips: AnimatedClip[],
-  narrations: string[],
-  withSubtitles: boolean
-): Promise<{ output: string; seconds: number; words: TranscribedWord[] }> {
+  clips: Array<{ sceneIndex: number; data: Uint8Array | null }>,
+  seconds: number[],
+  narration: Uint8Array | null
+): Promise<{ output: string; seconds: number }> {
   const inputs: string[] = [];
-  const timed: Array<{ words: TranscribedWord[]; start: number }> = [];
-  let start = 0;
   for (const clip of clips) {
     const name = `toma-${String(clip.sceneIndex + 1).padStart(2, "0")}`;
     const video = path.join(dir, `${name}-clip.mp4`);
     await writeFile(video, clip.data!);
-    let narration: string | null = null;
-    if (clip.audio?.length) {
-      narration = path.join(dir, `${name}-voz.mp3`);
-      await writeFile(narration, clip.audio);
-    }
-    const seconds = clip.seconds ?? 3;
     const output = path.join(dir, `${name}.mp4`);
-    await runFfmpeg(buildShotArgs({ video, narration, seconds, ambient: await hasAudioStream(video), output }));
+    await runFfmpeg(buildShotArgs({ video, seconds: seconds[clip.sceneIndex], ambient: await hasAudioStream(video), output }));
     inputs.push(output);
-    if (withSubtitles && clip.audio?.length) {
-      const words = await transcribeWords({
-        audio: clip.audio,
-        filename: `${name}.mp3`,
-        mimeType: "audio/mpeg",
-        language: "es",
-        prompt: narrations[clip.sceneIndex] || undefined,
-      });
-      timed.push({ words, start });
-    }
-    start += seconds;
   }
+  const joined = path.join(dir, "tomas.mp4");
+  await runFfmpeg(buildFfmpegArgs(inputs, joined));
+  const total = seconds.reduce((sum, value) => sum + value, 0);
+  if (!narration?.length) return { output: joined, seconds: total };
+  const voice = path.join(dir, "narracion.mp3");
+  await writeFile(voice, narration);
   const output = path.join(dir, "final.mp4");
-  await runFfmpeg(buildFfmpegArgs(inputs, output));
-  return { output, seconds: start, words: offsetWords(timed) };
+  await runFfmpeg(buildNarrationMixArgs(joined, voice, output));
+  return { output, seconds: total };
 }
 
 /** Burns captions built from word timings into the video. */
@@ -330,11 +324,11 @@ export async function renderVideo(projectId: string) {
     let finalFile: string;
     let totalSeconds = seconds.reduce((total, value) => total + value, 0);
     if (project.mode === "animado") {
-      const plan = project.directPlan as { shots?: Array<{ narration?: string }> } | null;
-      const narrations = (plan?.shots ?? []).map((shot) => shot.narration ?? "");
-      const joined = await renderAnimatedShots(dir, clips, narrations, project.subtitles);
+      const plan = project.directPlan as { narration?: { seconds: number[]; words: TranscribedWord[] } } | null;
+      if (plan?.narration?.seconds?.length !== sceneCount) throw new Error("Falta la narración: usa «Rehacer narración»");
+      const joined = await renderAnimatedShots(dir, clips, plan.narration.seconds, project.narrationAudio);
       totalSeconds = joined.seconds;
-      finalFile = project.subtitles ? await burnWords(dir, joined.output, joined.words) : joined.output;
+      finalFile = project.subtitles ? await burnWords(dir, joined.output, plan.narration.words) : joined.output;
     } else {
       const inputs: string[] = [];
       for (const clip of clips) {

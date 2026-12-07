@@ -12,6 +12,8 @@ export async function GET(_request: NextRequest, ctx: RouteProps) {
   const { id } = await ctx.params;
   const project = await prisma.videoProject.findUnique({
     where: { id },
+    // Served on its own (/api/videos/animated/[id]/narration), never in JSON.
+    omit: { narrationAudio: true },
     include: {
       frames: {
         select: { id: true, sceneIndex: true, position: true, status: true, error: true, updatedAt: true },

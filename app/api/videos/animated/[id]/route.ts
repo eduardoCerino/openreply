@@ -17,13 +17,15 @@ const actionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("regenerate-character"), index }),
   z.object({ action: z.literal("regenerate-shot-image"), index }),
   z.object({ action: z.literal("regenerate-clip"), index }),
+  z.object({ action: z.literal("regenerate-narration") }),
   z.object({ action: z.literal("replan") }),
 ]);
 
 /**
  * Moves an animated video along: approve the characters, then the
  * storyboard; redo one character (and every shot image), one shot image
- * (and its clip) or one clip; "replan" starts over from the script.
+ * (and its clip), one clip or the narration; "replan" starts over from the
+ * script.
  */
 export async function POST(request: NextRequest, ctx: RouteProps) {
   const { error } = await requireBlogAdmin();
@@ -83,6 +85,12 @@ export async function POST(request: NextRequest, ctx: RouteProps) {
   if (action.action === "regenerate-character") await resetAnimatedVideo(id, { kind: "character", index: action.index });
   if (action.action === "regenerate-shot-image") await resetAnimatedVideo(id, { kind: "shot-image", index: action.index });
   if (action.action === "regenerate-clip") await resetAnimatedVideo(id, { kind: "clip", index: action.index });
+  if (action.action === "regenerate-narration") {
+    if (!project.storyboardApprovedAt) {
+      return NextResponse.json({ success: false, error: "La narración se graba después de aprobar las tomas" }, { status: 409 });
+    }
+    await resetAnimatedVideo(id, { kind: "narration" });
+  }
   if (action.action === "replan") await resetAnimatedVideo(id, { kind: "plan" });
   await prisma.videoProject.update({ where: { id }, data: { error: null } });
   await enqueueAnimatedJob(id);

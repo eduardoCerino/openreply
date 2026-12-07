@@ -5,7 +5,14 @@ import path from "node:path";
 import { del } from "@vercel/blob";
 import { Prisma } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
-import { generateImage, generateStructured, generateWithReferences, synthesizeSpeech } from "@/lib/blog/openai";
+import {
+  generateImage,
+  generateStructured,
+  generateWithReferences,
+  synthesizeSpeech,
+  transcribeWords,
+  type TranscribedWord,
+} from "@/lib/blog/openai";
 import {
   CLIP_NO_TEXT_RULE,
   DEFAULT_VIDEO_TEXT_MODEL,
@@ -24,16 +31,19 @@ import { toSpoken } from "@/lib/video/script";
 //   plan (characters + shot list with narration) → one design image per
 //   character → [approve characters] → the start image of every shot, with
 //   the character designs and the tub photo as references → [approve
-//   storyboard] → per shot: narration (TTS, sets the shot length) and a Grok
-//   clip with ambient sound only → render: cuts, punch-ins, narration mixed
-//   over the ambient sound, subtitles from the narration.
+//   storyboard] → one continuous narration for the whole video (TTS, read
+//   in one go so it sounds natural), whose word timings set where every shot
+//   cuts → a Grok clip per shot with ambient sound only → render: cuts,
+//   punch-ins, the narration over the ambient sound, subtitles from its words.
 
 export const ANIMATED_PRODUCTS = ["creatina", "inositol", "ninguno"] as const;
 export type AnimatedProduct = (typeof ANIMATED_PRODUCTS)[number];
 export const ANIMATED_DURATION = { min: 15, max: 60, default: 30 } as const;
 export const SHOT_SECONDS = { min: 2, max: 6 } as const;
-/** A shot never runs longer than this, even with a long narration line. */
-export const MAX_SHOT_SECONDS = 10;
+/** Grok renders 1 to 15 s; a clip is never shorter than this. */
+export const CLIP_SECONDS_RANGE = { min: 2, max: 15 } as const;
+/** The last shot holds this long after the narrator stops. */
+export const NARRATION_TAIL = 0.8;
 export const MAX_CHARACTERS = 3;
 /** Positions of the frames an animated video stores (VideoFrame.position). */
 export const CHARACTER_POSITION = "personaje";
@@ -44,7 +54,7 @@ const CONCURRENCY = 3;
 export const ANIMATED_VOICES = { femenina: "marin", masculina: "cedar" } as const;
 export type AnimatedVoice = keyof typeof ANIMATED_VOICES;
 const VOICE_INSTRUCTIONS =
-  "Habla en español de México con acento mexicano natural. Eres el narrador de un corto de película animada familiar: cálido, expresivo y con energía, ritmo ágil, sin sonar a anuncio ni exagerar.";
+  "Habla en español de México con acento mexicano natural. Cuentas un cortometraje animado de corrido, como una narradora de cuentos cercana que se lo cuenta a una amiga: cálida, con entonación variada y emoción según la escena, pausas breves y naturales entre frases, ritmo ágil. Nunca leas palabra por palabra ni suenes a anuncio o a voz de computadora.";
 
 /** The look every image and clip is described with. Never a studio or film name. */
 export const ANIMATED_STYLE =
@@ -66,11 +76,20 @@ export interface AnimatedShot {
   seconds: number;
 }
 
+/** The continuous narration: its length, the word timings and the length of every shot on it. */
+export interface AnimatedNarration {
+  duration: number;
+  seconds: number[];
+  words: TranscribedWord[];
+}
+
 export interface AnimatedPlan {
   title: string;
   voice: AnimatedVoice;
   characters: AnimatedCharacter[];
   shots: AnimatedShot[];
+  /** Set once the narration is recorded (after the storyboard is approved). */
+  narration?: AnimatedNarration;
   /** Reel caption and hashtags, written by /api/videos/[id]/caption. */
   caption?: string;
   hashtags?: string[];
@@ -298,10 +317,66 @@ export function buildShotClipPrompt(shot: AnimatedShot, seconds: number): string
     .join("\n");
 }
 
-/** A shot lasts its planned seconds, or longer when its narration needs it (whole seconds, capped). */
-export function shotSeconds(plannedSeconds: number, narrationSeconds: number | null): number {
-  const needed = narrationSeconds ? Math.ceil(narrationSeconds + 0.4) : 0;
-  return Math.min(MAX_SHOT_SECONDS, Math.max(plannedSeconds, needed, SHOT_SECONDS.min));
+function wordCount(text: string): number {
+  return text.split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+}
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
+
+/**
+ * Where every shot cuts on the continuous narration. A narrated shot starts
+ * when its first word is spoken (found by its position among all the
+ * narration words) and lasts until the next narrated shot starts, so the
+ * voice never stops between shots. Shots without narration share the time of
+ * the narrated shot before them (the first ones, of the one after), split by
+ * their planned seconds. The last shot ends NARRATION_TAIL after the voice.
+ */
+export function buildNarrationTimeline(
+  shots: Array<{ narration: string; seconds: number }>,
+  words: TranscribedWord[],
+  audioDuration: number
+): number[] {
+  const end = audioDuration + NARRATION_TAIL;
+  const counts = shots.map((shot) => wordCount(shot.narration));
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  const planned = shots.reduce((sum, shot) => sum + shot.seconds, 0) || 1;
+  if (!total) return shots.map((shot) => round2((shot.seconds / planned) * end));
+
+  // Start of each narrated shot on the audio.
+  const groups: Array<{ members: number[]; start: number }> = [];
+  const leading: number[] = [];
+  let spoken = 0;
+  shots.forEach((_, index) => {
+    if (!counts[index]) {
+      if (groups.length) groups[groups.length - 1].members.push(index);
+      else leading.push(index);
+      return;
+    }
+    let start = 0;
+    if (spoken > 0) {
+      const position = Math.min(words.length - 1, Math.round((spoken / total) * words.length));
+      start = words.length ? words[position].start : (spoken / total) * audioDuration;
+      // Never before (or right on top of) the previous cut.
+      const previous = groups[groups.length - 1]?.start ?? 0;
+      start = Math.min(Math.max(start, previous + 0.8), end - 0.8);
+    }
+    groups.push({ members: [index], start });
+    spoken += counts[index];
+  });
+  groups[0].members.unshift(...leading);
+
+  const seconds = new Array<number>(shots.length).fill(0);
+  groups.forEach((group, position) => {
+    const span = (groups[position + 1]?.start ?? end) - group.start;
+    const weight = group.members.reduce((sum, index) => sum + shots[index].seconds, 0) || 1;
+    for (const index of group.members) seconds[index] = round2((shots[index].seconds / weight) * span);
+  });
+  return seconds;
+}
+
+/** Whole seconds Grok renders for a shot: enough to cover it, within Grok's range. */
+export function clipDuration(seconds: number): number {
+  return Math.min(CLIP_SECONDS_RANGE.max, Math.max(CLIP_SECONDS_RANGE.min, Math.ceil(seconds)));
 }
 
 /** Length of an audio file in seconds (ffprobe ships with ffmpeg in the worker image). */
@@ -405,10 +480,52 @@ async function generateShotImage(projectId: string, plan: AnimatedPlan, index: n
   }
 }
 
-/** Narration first (it sets the shot length), then the Grok clip from the shot's image. */
+/**
+ * Records the whole narration in one TTS call and finds where each shot cuts
+ * on it (whisper word timings). Without any narration the shots keep their
+ * planned length, scaled to the duration.
+ */
+async function generateNarration(projectId: string, plan: AnimatedPlan): Promise<AnimatedPlan> {
+  const text = plan.shots
+    .map((shot) => toSpoken(shot.narration))
+    .filter(Boolean)
+    .join(" ");
+  let audio: Uint8Array | null = null;
+  let narration: AnimatedNarration;
+  if (!text) {
+    const duration = plan.shots.reduce((sum, shot) => sum + shot.seconds, 0);
+    narration = { duration, seconds: buildNarrationTimeline(plan.shots, [], duration - NARRATION_TAIL), words: [] };
+  } else {
+    audio = await synthesizeSpeech({
+      text,
+      voice: ANIMATED_VOICES[plan.voice] ?? ANIMATED_VOICES.femenina,
+      instructions: VOICE_INSTRUCTIONS,
+    });
+    const duration = await audioSeconds(audio);
+    const words = await transcribeWords({
+      audio,
+      filename: "narracion.mp3",
+      mimeType: "audio/mpeg",
+      language: "es",
+      prompt: text.slice(0, 700),
+    });
+    narration = { duration, seconds: buildNarrationTimeline(plan.shots, words, duration), words };
+  }
+  const next = { ...plan, narration };
+  await prisma.videoProject.update({
+    where: { id: projectId },
+    data: {
+      directPlan: next as unknown as Prisma.InputJsonValue,
+      narrationAudio: audio ? new Uint8Array(audio) : null,
+      narrationMimeType: audio ? "audio/mpeg" : null,
+    },
+  });
+  return next;
+}
+
+/** The Grok clip of a shot, long enough to cover its time on the narration. */
 async function generateShotClip(projectId: string, plan: AnimatedPlan, index: number) {
   const where = { projectId_sceneIndex: { projectId, sceneIndex: index } };
-  const existing = await prisma.videoClip.findUnique({ where });
   await prisma.videoClip.upsert({
     where,
     create: { projectId, sceneIndex: index, status: "GENERATING" },
@@ -416,22 +533,10 @@ async function generateShotClip(projectId: string, plan: AnimatedPlan, index: nu
   });
   try {
     const shot = plan.shots[index];
-    let audio: Uint8Array | null = existing?.audio ?? null;
-    let narrationSeconds: number | null = null;
-    if (shot.narration && !audio) {
-      audio = await synthesizeSpeech({
-        text: toSpoken(shot.narration),
-        voice: ANIMATED_VOICES[plan.voice] ?? ANIMATED_VOICES.femenina,
-        instructions: VOICE_INSTRUCTIONS,
-      });
-    }
-    if (audio) narrationSeconds = await audioSeconds(audio);
-    const seconds = shotSeconds(shot.seconds, narrationSeconds);
-    const prompt = buildShotClipPrompt(shot, seconds);
-    await prisma.videoClip.update({
-      where,
-      data: { prompt, seconds, audio: audio ? new Uint8Array(audio) : null, audioMimeType: audio ? "audio/mpeg" : null },
-    });
+    const seconds = plan.narration?.seconds[index] ?? shot.seconds;
+    const duration = clipDuration(seconds);
+    const prompt = buildShotClipPrompt(shot, duration);
+    await prisma.videoClip.update({ where, data: { prompt, seconds } });
 
     const frame = await prisma.videoFrame.findUnique({ where: frameKey(projectId, index, SHOT_POSITION) });
     if (frame?.status !== "READY" || !frame.data) throw new Error(`Falta la imagen de la toma ${index + 1}`);
@@ -439,7 +544,7 @@ async function generateShotClip(projectId: string, plan: AnimatedPlan, index: nu
       prompt,
       frame: frame.data,
       frameMimeType: frame.mimeType ?? "image/webp",
-      duration: seconds,
+      duration,
       name: `${projectId}-toma-${index + 1}`,
     });
     return await prisma.videoClip.update({
@@ -503,17 +608,20 @@ export async function runAnimatedVideo(projectId: string): Promise<AnimatedRunRe
     if (failedShot) throw new Error(`Falló la imagen de la toma ${failedShot.sceneIndex + 1}: ${failedShot.error ?? ""}`);
     if (!project.storyboardApprovedAt) return "AWAITING_STORYBOARD";
 
-    // 3. Narration and clip of every shot.
+    // 3. The narration, which sets where every shot cuts.
+    const timed = current.narration?.seconds?.length === current.shots.length ? current : await generateNarration(projectId, current);
+
+    // 4. The clip of every shot.
     const readyClips = new Set(project.clips.filter((clip) => clip.status === "READY").map((clip) => clip.sceneIndex));
     const missingClips = current.shots.map((_, index) => index).filter((index) => !readyClips.has(index));
     await inBatches(missingClips, CONCURRENCY, async (index) => {
-      await generateShotClip(projectId, current, index);
+      await generateShotClip(projectId, timed, index);
     });
     const clips = await prisma.videoClip.findMany({ where: { projectId }, select: { sceneIndex: true, status: true, error: true } });
     const failedClip = clips.find((clip) => clip.status !== "READY");
     if (failedClip) throw new Error(`Falló el clip de la toma ${failedClip.sceneIndex + 1}: ${failedClip.error ?? ""}`);
 
-    // 4. Final video.
+    // 5. Final video.
     await prepareRender(projectId);
     const render = await renderVideo(projectId);
     if (render.status !== "READY") throw new Error(`No se pudo unir el video: ${render.error ?? ""}`);
@@ -528,7 +636,8 @@ export type AnimatedResetTarget =
   | { kind: "plan" }
   | { kind: "character"; index: number }
   | { kind: "shot-image"; index: number }
-  | { kind: "clip"; index: number };
+  | { kind: "clip"; index: number }
+  | { kind: "narration" };
 
 async function dropRender(projectId: string) {
   const render = await prisma.videoRender.findUnique({ where: { projectId } });
@@ -539,8 +648,8 @@ async function dropRender(projectId: string) {
 /**
  * Marks what has to be redone before a rerun. A new character design redoes
  * every shot image (they were drawn from it) and asks for both approvals
- * again; a new shot image redoes that shot's clip; a new clip keeps the
- * narration.
+ * again; a new shot image redoes that shot's clip; a new clip or a new
+ * narration keeps everything else.
  */
 export async function resetAnimatedVideo(projectId: string, target: AnimatedResetTarget) {
   if (target.kind === "plan") {
@@ -548,7 +657,13 @@ export async function resetAnimatedVideo(projectId: string, target: AnimatedRese
     await prisma.videoClip.deleteMany({ where: { projectId } });
     await prisma.videoProject.update({
       where: { id: projectId },
-      data: { directPlan: Prisma.DbNull, imageApprovedAt: null, storyboardApprovedAt: null },
+      data: {
+        directPlan: Prisma.DbNull,
+        imageApprovedAt: null,
+        storyboardApprovedAt: null,
+        narrationAudio: null,
+        narrationMimeType: null,
+      },
     });
   }
   if (target.kind === "character") {
@@ -564,6 +679,17 @@ export async function resetAnimatedVideo(projectId: string, target: AnimatedRese
   if (target.kind === "shot-image") {
     await prisma.videoFrame.deleteMany({ where: { projectId, position: SHOT_POSITION, sceneIndex: target.index } });
     await prisma.videoClip.deleteMany({ where: { projectId, sceneIndex: target.index } });
+  }
+  if (target.kind === "narration") {
+    // Clips already made are kept: the render trims them, or holds their last
+    // frame when a shot now runs longer.
+    const project = await prisma.videoProject.findUniqueOrThrow({ where: { id: projectId }, select: { directPlan: true } });
+    const plan = { ...((project.directPlan ?? {}) as unknown as AnimatedPlan) };
+    delete plan.narration;
+    await prisma.videoProject.update({
+      where: { id: projectId },
+      data: { directPlan: plan as unknown as Prisma.InputJsonValue, narrationAudio: null, narrationMimeType: null },
+    });
   }
   if (target.kind === "clip") {
     // Not PENDING: the panel reads PENDING as "generating" and would lock if

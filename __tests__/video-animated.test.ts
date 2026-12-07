@@ -7,10 +7,11 @@ import {
   normalizeAnimatedPlan,
   shotCharacters,
   shotRange,
-  shotSeconds,
+  buildNarrationTimeline,
+  clipDuration,
   type AnimatedPlan,
 } from "../lib/video/animated";
-import { buildShotArgs, clipSeconds, offsetWords } from "../lib/video/render";
+import { buildNarrationMixArgs, buildShotArgs, clipSeconds } from "../lib/video/render";
 
 const plan: AnimatedPlan = {
   title: "La Fatiga",
@@ -99,49 +100,82 @@ describe("prompts", () => {
   });
 });
 
-describe("shotSeconds", () => {
-  it("stretches a shot to fit its narration, in whole seconds", () => {
-    expect(shotSeconds(3, null)).toBe(3);
-    expect(shotSeconds(3, 2.1)).toBe(3);
-    expect(shotSeconds(3, 3.4)).toBe(4);
-    expect(shotSeconds(2, 30)).toBe(10);
+const word = (text: string, start: number) => ({ word: text, start, end: start + 0.3 });
+
+describe("buildNarrationTimeline", () => {
+  const shots = [
+    { narration: "Uno dos tres", seconds: 3 },
+    { narration: "", seconds: 2 },
+    { narration: "cuatro cinco", seconds: 3 },
+    { narration: "seis", seconds: 2 },
+  ];
+  const words = [word("Uno", 0.1), word("dos", 0.5), word("tres", 0.9), word("cuatro", 2.0), word("cinco", 2.4), word("seis", 3.5)];
+
+  it("cuts each narrated shot where its first word is spoken, so the voice never stops", () => {
+    const seconds = buildNarrationTimeline(shots, words, 3.9);
+    // Shot 1 + the silent shot 2 share 0 → 2.0, shot 3 runs 2.0 → 3.5, shot 4 runs 3.5 → 3.9 + tail.
+    expect(seconds).toEqual([1.2, 0.8, 1.5, 1.2]);
+    expect(seconds.reduce((sum, value) => sum + value, 0)).toBeCloseTo(4.7);
+  });
+
+  it("gives leading silent shots part of the first narrated shot", () => {
+    const seconds = buildNarrationTimeline([{ narration: "", seconds: 2 }, ...shots.slice(0, 1)], words.slice(0, 3), 1.2);
+    expect(seconds).toEqual([0.8, 1.2]);
+  });
+
+  it("scales the planned lengths when there is no narration", () => {
+    expect(buildNarrationTimeline([{ narration: "", seconds: 2 }, { narration: "", seconds: 2 }], [], 3.2)).toEqual([2, 2]);
+  });
+
+  it("never puts two cuts on top of each other", () => {
+    const seconds = buildNarrationTimeline(
+      [{ narration: "a", seconds: 2 }, { narration: "b", seconds: 2 }],
+      [word("a", 0), word("b", 0.1)],
+      2
+    );
+    expect(seconds[0]).toBeGreaterThanOrEqual(0.8);
+  });
+});
+
+describe("clipDuration", () => {
+  it("renders whole seconds that cover the shot, within Grok's 2-15 s", () => {
+    expect(clipDuration(1.2)).toBe(2);
+    expect(clipDuration(3.4)).toBe(4);
+    expect(clipDuration(22)).toBe(15);
   });
 });
 
 describe("buildShotArgs", () => {
-  it("punches in halfway through longer shots and mixes the narration over the ambient sound", () => {
-    const args = buildShotArgs({ video: "clip.mp4", narration: "voz.mp3", seconds: 5, ambient: true, output: "toma.mp4" });
+  it("punches in halfway through longer shots and keeps the ambient sound low", () => {
+    const args = buildShotArgs({ video: "clip.mp4", seconds: 5, ambient: true, output: "toma.mp4" });
     const graph = args[args.indexOf("-filter_complex") + 1];
     expect(graph).toContain("trim=duration=2.5");
     expect(graph).toContain("trim=start=2.5");
     expect(graph).toContain("scale=864:1536,crop=720:1280");
     expect(graph).toContain("volume=0.3");
-    expect(graph).toContain("amix=inputs=2");
-    expect(args).toContain("voz.mp3");
+    expect(args).not.toContain("anullsrc=r=48000:cl=stereo");
   });
 
-  it("keeps short shots in one framing and uses silence without narration or ambient sound", () => {
-    const args = buildShotArgs({ video: "clip.mp4", narration: null, seconds: 3, ambient: false, output: "toma.mp4" });
+  it("keeps short shots in one framing and uses silence when the clip has no sound", () => {
+    const args = buildShotArgs({ video: "clip.mp4", seconds: 1.6, ambient: false, output: "toma.mp4" });
     const graph = args[args.indexOf("-filter_complex") + 1];
     expect(graph).not.toContain("split");
-    expect(graph).not.toContain("amix");
+    expect(graph).toContain("[1:a]");
     expect(args).toContain("anullsrc=r=48000:cl=stereo");
+    expect(args).toContain("1.6");
+  });
+});
+
+describe("buildNarrationMixArgs", () => {
+  it("mixes the narration over the joined shots without re-encoding the video", () => {
+    const args = buildNarrationMixArgs("tomas.mp4", "narracion.mp3", "final.mp4");
+    expect(args[args.indexOf("-filter_complex") + 1]).toContain("amix=inputs=2:duration=first");
+    expect(args).toContain("copy");
   });
 });
 
 describe("render helpers", () => {
   it("counts the shots of an animated plan", () => {
     expect(clipSeconds({ script: null, directPlan: plan })).toEqual([3, 2]);
-  });
-
-  it("moves word timings to where each shot starts", () => {
-    const words = offsetWords([
-      { words: [{ word: "Hola", start: 0.1, end: 0.4 }], start: 0 },
-      { words: [{ word: "Sofi", start: 0.2, end: 0.6 }], start: 3 },
-    ]);
-    expect(words).toEqual([
-      { word: "Hola", start: 0.1, end: 0.4 },
-      { word: "Sofi", start: 3.2, end: 3.6 },
-    ]);
   });
 });
