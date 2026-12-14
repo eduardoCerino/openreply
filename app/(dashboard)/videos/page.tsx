@@ -435,7 +435,7 @@ export default function VideosPage() {
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-foreground">Video animado</h2>
           <p className="mt-1 text-sm text-muted">
-            Una mini historia en 3D tipo película: villano con cara, tomas cortas, el bote como héroe y un narrador.
+            Una mini historia en 3D tipo película: villano con cara, una o dos tomas largas, el bote como héroe y personajes que hablan.
           </p>
         </div>
         <Link

@@ -72,7 +72,7 @@ export async function POST(request: NextRequest) {
       product,
       channel: "organico",
       directScript: script,
-      // Set once the narration is recorded: the script decides the length.
+      // Set once the clips are made: the script's dialogue decides the length.
       subtitles,
       model: DEFAULT_VIDEO_TEXT_MODEL,
       createdById: context.userId,

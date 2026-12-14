@@ -2,7 +2,8 @@
 
 /**
  * Videos — one animated video: the characters (approve them), the storyboard
- * (one image per shot, approve it), then each shot's clip and narration and
+ * (one image per shot, approve it), then each shot's clip, speaking its own
+ * dialogue, and
  * the final video with its publication. The worker stops at both approvals;
  * otherwise it runs by itself and this page follows it.
  */
@@ -16,10 +17,11 @@ type RowStatus = "PENDING" | "GENERATING" | "READY" | "FAILED";
 
 interface Plan {
   title: string;
-  voice: string;
-  characters: Array<{ name: string; role: string; look: string }>;
+  narratorVoice?: string;
+  characters: Array<{ name: string; role: string; look: string; voice?: string }>;
   shots: Array<{
-    narration: string;
+    /** Missing on plans from before the dialogue; the worker plans those again. */
+    lines?: Array<{ speaker: string; text: string; delivery: string }>;
     image: string;
     action: string;
     camera: string;
@@ -27,7 +29,6 @@ interface Plan {
     productVisible: boolean;
     seconds: number;
   }>;
-  narration?: { duration: number; seconds: number[] };
   caption?: string;
   hashtags?: string[];
 }
@@ -157,14 +158,13 @@ export default function AnimatedVideoReviewPage() {
   const waiting = waitingOn(project);
   const running = !project.error && project.render?.status !== "READY" && !waiting;
   const locked = busy || running || published;
-  const timeline = plan?.narration?.seconds;
-  const shotLength = (index: number) => timeline?.[index] ?? shots[index]?.seconds ?? 0;
+  const shotLength = (index: number) => clips.find((clip) => clip.sceneIndex === index)?.seconds ?? shots[index]?.seconds ?? 0;
   const totalSeconds = shots.reduce((total, _, index) => total + shotLength(index), 0);
 
   const step = project.error
     ? "Se detuvo. Revisa el error y reintenta."
     : !plan
-      ? "Escribiendo la historia: personajes, tomas y narración…"
+      ? "Escribiendo la historia: personajes, voces, tomas y diálogos…"
       : !project.imageApprovedAt
         ? waiting === "personajes"
           ? "Revisa los personajes. Rehaz el que no te guste y aprueba para crear las tomas."
@@ -173,12 +173,10 @@ export default function AnimatedVideoReviewPage() {
           ? waiting === "tomas"
             ? "Revisa las tomas. Rehaz la imagen que no te guste y aprueba para animar el video."
             : `Creando las imágenes de las tomas (${shotImagesReady}/${shots.length})…`
-          : !plan.narration
-            ? "Grabando la narración y acomodando los cortes de las tomas…"
-            : clipsReady < shots.length
-            ? `Animando las tomas y grabando la narración (${clipsReady}/${shots.length})…`
+          : clipsReady < shots.length
+            ? `Animando las tomas con sus voces (${clipsReady}/${shots.length})…`
             : project.render?.status !== "READY"
-              ? "Editando: cortes, narración" + (project.subtitles ? " y subtítulos…" : "…")
+              ? "Editando: cortes" + (project.subtitles ? " y subtítulos…" : "…")
               : "Video listo.";
 
   return (
@@ -189,8 +187,8 @@ export default function AnimatedVideoReviewPage() {
         </Link>
         <h1 className="text-xl font-semibold text-foreground">{plan?.title || "Video animado"}</h1>
         <p className="text-sm text-muted">
-          {plan?.narration ? `${Math.round(totalSeconds)} s` : "Duración según el guion"} · {PRODUCT_LABEL[project.product] ?? project.product} · 3D animado · narrador
-          {plan ? ` (voz ${plan.voice})` : ""}
+          {plan ? `unos ${Math.round(totalSeconds)} s` : "Duración según el guion"} · {PRODUCT_LABEL[project.product] ?? project.product} ·
+          3D animado · voces de la IA de video
           {project.subtitles ? " · con subtítulos" : ""}
         </p>
       </div>
@@ -245,7 +243,8 @@ export default function AnimatedVideoReviewPage() {
         )}
         {plan && (
           <p className="text-xs text-muted">
-            {shots.length} tomas · unos {Math.round(totalSeconds)} s. Narración: “{shots.map((shot) => shot.narration).filter(Boolean).join(" ")}”
+            {shots.length} tomas · unos {Math.round(totalSeconds)} s
+            {plan.narratorVoice ? ` · Voz del narrador: ${plan.narratorVoice}` : ""}
           </p>
         )}
       </section>
@@ -293,8 +292,9 @@ export default function AnimatedVideoReviewPage() {
                     </button>
                   )}
                   <details className="text-xs text-muted">
-                    <summary className="cursor-pointer">Diseño</summary>
+                    <summary className="cursor-pointer">Diseño y voz</summary>
                     <p className="mt-1 whitespace-pre-line">{character.look}</p>
+                    {character.voice && <p className="mt-1">Voz: {character.voice}</p>}
                   </details>
                 </div>
               );
@@ -302,50 +302,6 @@ export default function AnimatedVideoReviewPage() {
           </div>
         )}
       </section>
-
-      {project.storyboardApprovedAt && (
-        <section className="panel space-y-3 rounded-lg p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-foreground">Narración</h2>
-            {plan?.narration && (
-              <button
-                type="button"
-                onClick={() =>
-                  rerun(
-                    { action: "regenerate-narration" },
-                    "¿Grabar la narración otra vez? Los clips se conservan; los cortes se acomodan a la nueva voz."
-                  )
-                }
-                disabled={locked}
-                className={linkButton}
-              >
-                Rehacer narración
-              </button>
-            )}
-          </div>
-          {plan?.narration ? (
-            plan.narration.duration > 0 && shots.some((shot) => shot.narration) ? (
-              <>
-                <audio
-                  key={project.updatedAt}
-                  src={`/api/videos/animated/${project.id}/narration?v=${encodeURIComponent(project.updatedAt)}`}
-                  controls
-                  preload="none"
-                  className="w-full max-w-md"
-                />
-                <p className="text-xs text-muted">
-                  Una sola voz de corrido ({plan.narration.duration.toFixed(1)} s). Cada toma corta donde empieza su frase, así que
-                  la voz nunca se detiene.
-                </p>
-              </>
-            ) : (
-              <p className="text-sm text-muted">Este video no tiene narración.</p>
-            )
-          ) : (
-            <p className="text-sm text-muted">Se graba al aprobar las tomas.</p>
-          )}
-        </section>
-      )}
 
       {project.imageApprovedAt && (
         <section className="panel space-y-3 rounded-lg p-4">
@@ -386,7 +342,12 @@ export default function AnimatedVideoReviewPage() {
                   ) : (
                     <StatusBox status={frame?.status} error={frame?.error} waiting="En cola" />
                   )}
-                  {shot.narration && <p className="text-xs text-foreground">“{shot.narration}”</p>}
+                  {(shot.lines ?? []).map((line, lineIndex) => (
+                    <p key={lineIndex} className="text-xs text-foreground" title={line.delivery}>
+                      <span className="font-semibold">{line.speaker}:</span> “{line.text}”
+                      <span className="block text-[11px] text-muted">{line.delivery}</span>
+                    </p>
+                  ))}
                   <p className="text-[11px] text-muted">{shot.camera}</p>
                   <div className="flex flex-wrap gap-3">
                     {frame && (frame.status === "READY" || frame.status === "FAILED") && (

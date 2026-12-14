@@ -24,7 +24,7 @@ const PRODUCTS = [
 
 
 const EXAMPLE =
-  "La Fatiga es un monstruito gris y pesado que se le sube a la espalda a Sofi cada vez que entra al gym; no la deja terminar ni una serie. Un día Sofi encuentra su bote de creatina Peach Perfect, se toma su scoop y en la siguiente serie la Fatiga sale volando. Termina con Sofi sonriendo y el bote en primer plano.\n\nNarrador: “¿Sientes que algo te jala para abajo en cada serie?”";
+  "La Fatiga es un monstruito gris y pesado que se le sube a la espalda a Sofi cada vez que entra al gym; no la deja terminar ni una serie. Un día Sofi encuentra su bote de creatina Peach Perfect, se toma su scoop y en la siguiente serie la Fatiga sale volando. Termina con Sofi sonriendo y el bote en primer plano.\n\nNarrador: “¿Sientes que algo te jala para abajo en cada serie?”\nLa Fatiga: “Hoy tampoco terminas, mi reina.”";
 
 interface AnimatedRow {
   id: string;
@@ -100,8 +100,8 @@ export default function AnimatedVideoPage() {
         </Link>
         <h1 className="text-xl font-semibold text-foreground">Video animado</h1>
         <p className="max-w-3xl text-sm text-muted">
-          Una mini historia animada en 3D tipo película: un villano con cara para el problema, tomas cortas con cambios de
-          cámara, el bote real como héroe y un narrador. Primero apruebas los personajes, luego las tomas, y después se
+          Una mini historia animada en 3D tipo película: un villano con cara para el problema, una o dos tomas largas
+          (hasta 15 s cada una), el bote real como héroe, y personajes que hablan con sus propias voces y gestos. Primero apruebas los personajes, luego las tomas, y después se
           generan los clips y el video final.
         </p>
       </div>
@@ -110,9 +110,9 @@ export default function AnimatedVideoPage() {
         <label className="block space-y-1.5">
           <span className="text-sm font-medium text-foreground">Guion o historia</span>
           <span className="block text-xs text-muted">
-            Cuenta la historia: quién tiene el problema, cómo se ve el villano, cómo llega el producto y cómo termina. Las líneas
-            entre comillas las dice el narrador tal cual; si no hay, la IA escribe la narración. La duración sale sola del
-            guion: el video dura lo que dura su narración.
+            Cuenta la historia: quién tiene el problema, cómo se ve el villano, cómo llega el producto y cómo termina. Escribe los
+            diálogos como «Personaje: “…”» o «Narrador: “…”» y se dicen tal cual, con la emoción de cada escena; si no hay,
+            la IA los escribe. La duración sale sola del guion.
           </span>
           <textarea
             value={script}
@@ -149,7 +149,7 @@ export default function AnimatedVideoPage() {
           <input type="checkbox" checked={subtitles} onChange={(event) => setSubtitles(event.target.checked)} className="mt-1" />
           <span>
             Subtítulos
-            <span className="block text-xs text-muted">Se ponen en edición a partir de la voz del narrador. La IA de video nunca escribe texto.</span>
+            <span className="block text-xs text-muted">Se ponen en edición a partir de las voces del video. La IA de video nunca escribe texto.</span>
           </span>
         </label>
 
@@ -157,7 +157,7 @@ export default function AnimatedVideoPage() {
           <button type="submit" disabled={submitting} className={primaryButton}>
             {submitting ? "Enviando…" : "Crear personajes"}
           </button>
-          <span className="text-xs text-muted">720p · vertical 9:16 · narrador con voz en español de México. Tarda varios minutos.</span>
+          <span className="text-xs text-muted">720p · vertical 9:16 · voces y gestos de la IA de video, en español de México. Tarda varios minutos.</span>
         </div>
         {error && <p className="text-sm text-error">{error}</p>}
       </form>

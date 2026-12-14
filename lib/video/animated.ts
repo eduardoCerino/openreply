@@ -1,18 +1,7 @@
-import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { del } from "@vercel/blob";
 import { Prisma } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
-import {
-  generateImage,
-  generateStructured,
-  generateWithReferences,
-  synthesizeSpeech,
-  transcribeWords,
-  type TranscribedWord,
-} from "@/lib/blog/openai";
+import { generateImage, generateStructured, generateWithReferences } from "@/lib/blog/openai";
 import {
   CLIP_NO_TEXT_RULE,
   DEFAULT_VIDEO_TEXT_MODEL,
@@ -25,37 +14,41 @@ import { prepareRender, renderVideo } from "@/lib/video/render";
 import { toSpoken } from "@/lib/video/script";
 
 // Animated videos (/videos/animado): a 3D animated story in the style of the
-// viral supplement ads (a villain with a face for the problem, short shots
-// with camera changes, the real tub as the hero, one narrator). Pipeline, in
-// the worker:
-//   plan (characters + shot list with narration) → one design image per
-//   character → [approve characters] → the start image of every shot, with
-//   the character designs and the tub photo as references → [approve
-//   storyboard] → one continuous narration for the whole video (TTS, read
-//   in one go so it sounds natural), whose word timings set where every shot
-//   cuts → a Grok clip per shot with ambient sound only → render: cuts,
-//   punch-ins, the narration over the ambient sound, subtitles from its words.
+// viral supplement ads (a villain with a face for the problem, told in as
+// few long shots as possible, the real tub as the hero, characters that talk and a
+// narrator). Pipeline, in the worker:
+//   plan (characters with their look and voice + shot list with dialogue) →
+//   one design image per character → [approve characters] → the start image
+//   of every shot, with the character designs and the tub photo as
+//   references → [approve storyboard] → a Grok clip per shot that speaks its
+//   own lines (each voice described the same way in every shot, the delivery
+//   and expressions changing with the dialogue) → render: cuts, punch-ins,
+//   subtitles transcribed from the joined audio.
 
 export const ANIMATED_PRODUCTS = ["creatina", "inositol", "ninguno"] as const;
 export type AnimatedProduct = (typeof ANIMATED_PRODUCTS)[number];
-/** The script sets the length; these only bound the shot list. */
-export const SHOT_COUNT = { min: 4, max: 24 } as const;
-export const SHOT_SECONDS = { min: 2, max: 6 } as const;
-/** Grok renders 1 to 15 s; a clip is never shorter than this. */
-export const CLIP_SECONDS_RANGE = { min: 2, max: 15 } as const;
-/** The last shot holds this long after the narrator stops. */
-export const NARRATION_TAIL = 0.8;
+/**
+ * The script sets the length. As few shots as possible: each one is a single
+ * Grok clip of up to 15 s, so a 25 s story is 2 shots. More only for a long
+ * script or a change of place.
+ */
+export const SHOT_COUNT = { min: 1, max: 8 } as const;
+export const SHOT_SECONDS = { min: 3, max: 15 } as const;
+/** Words that fit in one shot at WORDS_PER_SECOND, leaving a beat at the end. */
+export const MAX_SHOT_WORDS = 32;
+/** Speaking pace the shot lengths are planned with (words per second). */
+export const WORDS_PER_SECOND = 2.5;
 export const MAX_CHARACTERS = 3;
+export const MAX_LINES_PER_SHOT = 8;
+/** Speaker of the off-screen lines. */
+export const NARRATOR = "Narrador";
 /** Positions of the frames an animated video stores (VideoFrame.position). */
 export const CHARACTER_POSITION = "personaje";
 export const SHOT_POSITION = "inicio";
 /** How many images or clips run at the same time. */
 const CONCURRENCY = 3;
-
-export const ANIMATED_VOICES = { femenina: "marin", masculina: "cedar" } as const;
-export type AnimatedVoice = keyof typeof ANIMATED_VOICES;
-const VOICE_INSTRUCTIONS =
-  "Habla en español de México con acento mexicano natural. Cuentas un cortometraje animado de corrido, como una narradora de cuentos cercana que se lo cuenta a una amiga: cálida, con entonación variada y emoción según la escena, pausas breves y naturales entre frases, ritmo ágil. Nunca leas palabra por palabra ni suenes a anuncio o a voz de computadora.";
+const DEFAULT_NARRATOR_VOICE =
+  "Warm, expressive adult female storyteller voice, natural Mexican Spanish accent, friendly and lively.";
 
 /** The look every image and clip is described with. Never a studio or film name. */
 export const ANIMATED_STYLE =
@@ -65,10 +58,20 @@ export interface AnimatedCharacter {
   name: string;
   role: string;
   look: string;
+  /** How the character sounds, repeated in every clip so the voice stays the same. */
+  voice: string;
+}
+
+export interface AnimatedLine {
+  /** A character's name, or NARRATOR for an off-screen line. */
+  speaker: string;
+  text: string;
+  /** Emotion, tone, pace and volume, with the matching face and body language. */
+  delivery: string;
 }
 
 export interface AnimatedShot {
-  narration: string;
+  lines: AnimatedLine[];
   image: string;
   action: string;
   camera: string;
@@ -77,20 +80,11 @@ export interface AnimatedShot {
   seconds: number;
 }
 
-/** The continuous narration: its length, the word timings and the length of every shot on it. */
-export interface AnimatedNarration {
-  duration: number;
-  seconds: number[];
-  words: TranscribedWord[];
-}
-
 export interface AnimatedPlan {
   title: string;
-  voice: AnimatedVoice;
+  narratorVoice: string;
   characters: AnimatedCharacter[];
   shots: AnimatedShot[];
-  /** Set once the narration is recorded (after the storyboard is approved). */
-  narration?: AnimatedNarration;
   /** Reel caption and hashtags, written by /api/videos/[id]/caption. */
   caption?: string;
   hashtags?: string[];
@@ -103,10 +97,14 @@ function errorMessage(error: unknown): string {
 const PLAN_SCHEMA = (range: { min: number; max: number }) => ({
   type: "object",
   additionalProperties: false,
-  required: ["title", "voice", "characters", "shots"],
+  required: ["title", "narratorVoice", "characters", "shots"],
   properties: {
     title: { type: "string", description: "Título corto del video en español." },
-    voice: { type: "string", enum: Object.keys(ANIMATED_VOICES), description: "Voz del narrador." },
+    narratorVoice: {
+      type: "string",
+      description:
+        "English. The off-screen narrator's voice: gender, age, pitch, timbre, energy and a natural Mexican Spanish accent. The same for the whole video.",
+    },
     characters: {
       type: "array",
       minItems: 1,
@@ -114,7 +112,7 @@ const PLAN_SCHEMA = (range: { min: number; max: number }) => ({
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["name", "role", "look"],
+        required: ["name", "role", "look", "voice"],
         properties: {
           name: { type: "string", description: "Short unique name, e.g. \"La Fatiga\" or \"Sofi\"." },
           role: { type: "string", description: "Role in the story in Spanish: villano, protagonista, aliado…" },
@@ -122,6 +120,11 @@ const PLAN_SCHEMA = (range: { min: number; max: number }) => ({
             type: "string",
             description:
               "English. A precise visual design another artist could redraw identically: species or body type, shape and size, colors, textures and materials, face and eyes, hair, outfit and accessories, one or two signature details. No names of existing characters.",
+          },
+          voice: {
+            type: "string",
+            description:
+              "English. How the character sounds, distinct from the others: gender, apparent age, pitch, timbre (raspy, squeaky, velvety…), usual attitude, and a natural Mexican Spanish accent. The same in every shot.",
           },
         },
       },
@@ -133,23 +136,38 @@ const PLAN_SCHEMA = (range: { min: number; max: number }) => ({
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["narration", "image", "action", "camera", "characters", "productVisible", "seconds"],
+        required: ["lines", "image", "action", "camera", "characters", "productVisible", "seconds"],
         properties: {
-          narration: {
-            type: "string",
-            description: "Mexican Spanish words the narrator says over this shot (empty when the shot has no narration). Short: it must fit in the shot.",
+          lines: {
+            type: "array",
+            maxItems: MAX_LINES_PER_SHOT,
+            description: "What is said in this shot, in order (empty for a silent shot).",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["speaker", "text", "delivery"],
+              properties: {
+                speaker: { type: "string", description: `A character's exact name, or "${NARRATOR}" for the off-screen narrator.` },
+                text: { type: "string", description: "Mexican Spanish words, short and natural (at most about 15 words)." },
+                delivery: {
+                  type: "string",
+                  description:
+                    "English. How this line is said and acted: emotion, tone, pace and volume, plus the speaker's facial expression and body language (for the narrator, only the voice), e.g. \"smug and teasing, slow, low voice; narrowed eyes, sly grin, arms crossed\".",
+                },
+              },
+            },
           },
           image: {
             type: "string",
             description:
-              "English. The first frame of the shot as a still: setting, which characters, their poses and expressions, the props and the light. No on-screen text.",
+              "English. The first frame of the shot as a still: setting, which characters, their poses and the expressions of the first line's emotion, the props and the light. No on-screen text.",
           },
-          action: { type: "string", description: "English. The one thing that moves or happens during the shot." },
+          action: { type: "string", description: "English. What happens during the shot besides the speaking: its beats in order, in one place." },
           camera: {
             type: "string",
             description: "English. Shot size and one camera move, e.g. \"low-angle wide shot, slow push-in\" or \"extreme close-up, static\".",
           },
-          characters: { type: "array", items: { type: "string" }, description: "Names of the characters in the shot." },
+          characters: { type: "array", items: { type: "string" }, description: "Names of the characters on screen, speakers included." },
           productVisible: { type: "boolean", description: "True when the supplement tub appears in the shot." },
           seconds: { type: "integer", minimum: SHOT_SECONDS.min, maximum: SHOT_SECONDS.max },
         },
@@ -163,23 +181,29 @@ const PRODUCT_NAMES: Record<string, string> = {
   inositol: "the Peach Perfect inositol tub (Inositol Multivitamin™, pink lemonade flavor)",
 };
 
-const PLAN_INSTRUCTIONS = `You turn a script into the storyboard of a short vertical 3D animated ad, in the style of the viral animated supplement ads on TikTok and Reels: a tiny story with characters, many short shots with camera changes, one narrator.
+const PLAN_INSTRUCTIONS = `You turn a script into the storyboard of a short vertical 3D animated ad, in the style of the viral animated supplement ads on TikTok and Reels: a tiny story with characters who talk, many short shots with camera changes, and an off-screen narrator when it helps.
 
 Story rules:
-- Hook in the first shot (0-2 s): the problem is already on screen, ideally as a character with a face (a villain or creature that embodies it), or the protagonist in trouble.
-- Then the problem escalates for a few shots, the product arrives near the middle as the turning point, the villain loses, and the story ends on a satisfying payoff with the product in the last shot.
+- Hook in the first 2 seconds: the problem is already on screen, ideally as a character with a face (a villain or creature that embodies it), or the protagonist in trouble.
+- Then the problem escalates, the product arrives near the middle as the turning point, the villain loses, and the story ends on a satisfying payoff with the product visible at the end.
 - The supplement tub is a real product prop, never a character: it never has a face, eyes, arms or legs and never talks. Characters can hold it, find it, or it can appear in a heroic hero shot.
-- 1 to 3 characters. Keep them consistent: every shot uses the same names, and the visual design lives in each character's look.
-- Every shot is one continuous camera move of 2 to 6 seconds; vary shot sizes and angles between consecutive shots (wide, close-up, low angle, over the shoulder, extreme close-up of a detail).
+- 1 to 3 characters. Keep them consistent: every shot uses the same names; the look and the voice of each character live in its description.
+- AS FEW SHOTS AS POSSIBLE. Each shot is one continuous clip of up to ${SHOT_SECONDS.max} seconds that plays several beats of the story in the same place, with one smooth camera move. Fill a shot up to ${SHOT_SECONDS.max} s (about ${MAX_SHOT_WORDS} spoken words) before starting another; start a new shot only when that one is full or the story moves to another place. A story under ${SHOT_SECONDS.max} s is 1 shot, under ${SHOT_SECONDS.max * 2} s is 2 shots.
+- The action of a long shot is a short sequence of beats in order (e.g. "the villain jumps on her back and laughs; she reaches for the tub on the bench and drinks; the villain is flung away"), and both the tub and every character it needs are already in the first frame or within reach.
+- When there are 2 or more shots, the second uses a different shot size or angle.
 - Never write on-screen text, signs, captions or titles. Never name or imitate existing studios, films or characters.
 
-Narration rules:
-- In Mexican Spanish, as one narrator. If the script has quoted lines or narration, use them word for word, in order, spread over the shots; otherwise write it from the script.
-- The script sets the length: tell exactly the story it tells, without padding or cutting it short. Split the narration so each shot's line fits its seconds at about 2.5 words per second; a shot may have no narration (2-3 s). The video ends up as long as its narration.
+Dialogue rules (the video model speaks every line itself, with lip sync):
+- All speech in natural Mexican Spanish. Lines the script gives to a character (e.g. "INSULINA: …") are spoken by that character word for word; narrator lines and quoted lines without a speaker go to "${NARRATOR}" word for word, in order. Without lines in the script, write short, punchy dialogue and narration from it.
+- A speaking character is on screen in that shot, facing the camera enough for the mouth to be seen. The narrator is never on screen.
+- A shot holds the lines of all its beats, in order, at most about ${MAX_SHOT_WORDS} words in total; a shot may be silent.
+- Every line has a delivery that acts it: emotion, tone, pace and volume, plus the face and body language that go with it. Let the emotion change with the story (smug and mocking → shocked → panicked; calm and confident for the hero; relieved and happy at the end).
 - Health copy: structure/function wording only ("apoya tu energía", "te ayuda a…"). No cures, no medical promises, no numbers or results the script does not state, no before/after body changes.
-- Say the brand as "Peach Perfect".`;
+- Say the brand as "Peach Perfect".
 
-/** Plans an animated video: characters and the shot list with narration. */
+Length: the script sets it. Tell exactly the story it tells, without padding or cutting it short. Each shot's seconds fit its lines at about ${WORDS_PER_SECOND} words per second plus a beat, never more than ${SHOT_SECONDS.max}.`;
+
+/** Plans an animated video: characters (look and voice) and the shot list with dialogue. */
 export async function planAnimatedVideo(input: {
   script: string;
   product: string;
@@ -191,7 +215,7 @@ export async function planAnimatedVideo(input: {
     instructions: PLAN_INSTRUCTIONS,
     model: input.model ?? DEFAULT_VIDEO_TEXT_MODEL,
     input: [
-      "Vertical 9:16. As many shots as the story needs.",
+      "Vertical 9:16. As few shots as possible (one per 15 seconds of story).",
       `Product: ${PRODUCT_NAMES[input.product] ?? "none: no supplement tub appears in any shot"}.`,
       "",
       "SCRIPT:",
@@ -201,27 +225,59 @@ export async function planAnimatedVideo(input: {
   return normalizeAnimatedPlan(value, input.product);
 }
 
-/** Drops unknown character names, clamps the seconds and removes the tub when there is no product. */
+function wordCount(text: string): number {
+  return text.split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+}
+
+/** Seconds a shot needs: its planned length, or enough to say its lines with a beat to spare. */
+export function shotSeconds(shot: { lines: AnimatedLine[]; seconds: number }): number {
+  const words = shot.lines.reduce((sum, line) => sum + wordCount(line.text), 0);
+  const needed = words ? Math.ceil(words / WORDS_PER_SECOND + 1) : 0;
+  return Math.min(SHOT_SECONDS.max, Math.max(SHOT_SECONDS.min, Math.round(shot.seconds), needed));
+}
+
+/**
+ * Cleans the plan: known speakers only (anyone else is the narrator), every
+ * speaking character on screen, seconds that fit the lines, no tub without a
+ * product.
+ */
 export function normalizeAnimatedPlan(plan: AnimatedPlan, product: string): AnimatedPlan {
   const characters = plan.characters.slice(0, MAX_CHARACTERS).map((character) => ({
     name: character.name.trim(),
     role: character.role.trim(),
     look: character.look.trim(),
+    voice: (character.voice ?? "").trim(),
   }));
-  const names = new Set(characters.map((character) => character.name.toLowerCase()));
+  const canonical = (name: string) =>
+    characters.find((character) => character.name.toLowerCase() === name.trim().toLowerCase())?.name ?? null;
   return {
     title: plan.title.trim(),
-    voice: plan.voice in ANIMATED_VOICES ? plan.voice : "femenina",
+    narratorVoice: (plan.narratorVoice ?? "").trim() || DEFAULT_NARRATOR_VOICE,
     characters,
-    shots: plan.shots.map((shot) => ({
-      narration: shot.narration.trim(),
-      image: shot.image.trim(),
-      action: shot.action.trim(),
-      camera: shot.camera.trim(),
-      characters: shot.characters.filter((name) => names.has(name.trim().toLowerCase())).map((name) => name.trim()),
-      productVisible: product !== "ninguno" && shot.productVisible,
-      seconds: Math.min(SHOT_SECONDS.max, Math.max(SHOT_SECONDS.min, Math.round(shot.seconds))),
-    })),
+    shots: plan.shots.map((shot) => {
+      const lines = (shot.lines ?? [])
+        .slice(0, MAX_LINES_PER_SHOT)
+        .map((line) => ({
+          speaker: canonical(line.speaker) ?? NARRATOR,
+          text: line.text.trim(),
+          delivery: line.delivery.trim(),
+        }))
+        .filter((line) => line.text);
+      const onScreen = [
+        ...shot.characters.map(canonical),
+        ...lines.map((line) => (line.speaker === NARRATOR ? null : line.speaker)),
+      ].filter((name): name is string => Boolean(name));
+      const normalized = {
+        lines,
+        image: shot.image.trim(),
+        action: shot.action.trim(),
+        camera: shot.camera.trim(),
+        characters: [...new Set(onScreen)],
+        productVisible: product !== "ninguno" && shot.productVisible,
+        seconds: shot.seconds,
+      };
+      return { ...normalized, seconds: shotSeconds(normalized) };
+    }),
   };
 }
 
@@ -276,6 +332,9 @@ export function buildShotFramePrompt(
       : "No supplement tub, bottle or packaging in the frame.",
     cast.length ? `Characters: ${cast.map(({ character }) => `${character.name}: ${character.look}`).join(" | ")}` : "",
     `Scene: ${shot.image}`,
+    shot.lines[0] && shot.lines[0].speaker !== NARRATOR
+      ? `${shot.lines[0].speaker}'s expression and pose already show: ${shot.lines[0].delivery}. Mouth closed, about to speak.`
+      : "",
     `Camera: ${shot.camera} (this is the first frame of the shot).`,
     "Every character keeps natural anatomy for its design: no extra arms, hands, heads or duplicated characters.",
     references.product
@@ -286,116 +345,48 @@ export function buildShotFramePrompt(
     .join("\n");
 }
 
-/** The Grok prompt of a shot: motion and camera only, ambient sound, never voices or text. */
-export function buildShotClipPrompt(shot: AnimatedShot, seconds: number): string {
+/** One spoken line for Grok: who says it, with which voice, how, and the exact words. */
+function describeLine(plan: AnimatedPlan, line: AnimatedLine): string {
+  const words = `"${toSpoken(line.text)}"`;
+  if (line.speaker === NARRATOR) {
+    return `An off-screen narrator (voice: ${plan.narratorVoice}) says, ${line.delivery}: ${words}. Nobody on screen moves their lips while the narrator speaks.`;
+  }
+  const voice = characterByName(plan, line.speaker)?.character.voice;
+  return `${line.speaker}${voice ? ` (voice: ${voice})` : ""} says on screen, ${line.delivery}: ${words}. ${line.speaker}'s lips move in sync with every word, and the face and body act the line.`;
+}
+
+/**
+ * The Grok prompt of a shot: the motion, the camera and the dialogue the clip
+ * speaks itself, with each speaker's fixed voice and the line's delivery.
+ * Never text, never music.
+ */
+export function buildShotClipPrompt(plan: AnimatedPlan, shot: AnimatedShot, seconds: number): string {
+  const dialogue = shot.lines.length
+    ? [
+        "Dialogue, all in natural Mexican Spanish with a Mexican accent, in this order:",
+        ...shot.lines.map((line, index) => `${index + 1}. ${describeLine(plan, line)}`),
+        "Say exactly these words, nothing more: no extra words, no other voices. Start speaking within the first half second, leave short natural pauses between lines and between beats, and finish before the clip ends. Characters who are not speaking stay silent and react with their faces.",
+      ].join("\n")
+    : "Nobody speaks in this shot: no voices, no dialogue, no narration.";
   return [
     CLIP_NO_TEXT_RULE,
     "",
     `Stylised 3D animated feature-film shot, exactly ${seconds} seconds, vertical 9:16. One single continuous shot with no cuts. Keep the exact look of the characters, the scene, the colors and the lighting of the first frame.`,
-    `Action: ${shot.action}`,
+    `Action, in this order: ${shot.action}`,
     `Camera: ${shot.camera}`,
+    "",
+    dialogue,
+    "",
     shot.productVisible
-      ? "The supplement tub keeps its exact shape and label from the first frame: it never morphs, never gets a face, never multiplies."
+      ? "The supplement tub keeps its exact shape and label from the first frame: it never morphs, never gets a face, never talks, never multiplies."
       : "",
     "No new characters or objects appear. Every character keeps its design and natural anatomy: no extra arms, hands or heads.",
-    "Sound: only ambient sound and sound effects for the action. No voices, no speech, no dialogue, no narration, no singing, no music.",
+    "Sound: the dialogue above plus ambient sound and sound effects for the action. No music, no singing.",
     "",
     CLIP_NO_TEXT_RULE,
   ]
     .filter((line, index, lines) => line !== "" || lines[index - 1] !== "")
     .join("\n");
-}
-
-function wordCount(text: string): number {
-  return text.split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
-}
-
-const round2 = (value: number) => Math.round(value * 100) / 100;
-
-/**
- * Where every shot cuts on the continuous narration. A narrated shot starts
- * when its first word is spoken (found by its position among all the
- * narration words) and lasts until the next narrated shot starts, so the
- * voice never stops between shots. Shots without narration share the time of
- * the narrated shot before them (the first ones, of the one after), split by
- * their planned seconds. The last shot ends NARRATION_TAIL after the voice.
- */
-export function buildNarrationTimeline(
-  shots: Array<{ narration: string; seconds: number }>,
-  words: TranscribedWord[],
-  audioDuration: number
-): number[] {
-  const end = audioDuration + NARRATION_TAIL;
-  const counts = shots.map((shot) => wordCount(shot.narration));
-  const total = counts.reduce((sum, count) => sum + count, 0);
-  const planned = shots.reduce((sum, shot) => sum + shot.seconds, 0) || 1;
-  if (!total) return shots.map((shot) => round2((shot.seconds / planned) * end));
-
-  // Start of each narrated shot on the audio.
-  const groups: Array<{ members: number[]; start: number }> = [];
-  const leading: number[] = [];
-  let spoken = 0;
-  shots.forEach((_, index) => {
-    if (!counts[index]) {
-      if (groups.length) groups[groups.length - 1].members.push(index);
-      else leading.push(index);
-      return;
-    }
-    let start = 0;
-    if (spoken > 0) {
-      const position = Math.min(words.length - 1, Math.round((spoken / total) * words.length));
-      start = words.length ? words[position].start : (spoken / total) * audioDuration;
-      // Never before (or right on top of) the previous cut.
-      const previous = groups[groups.length - 1]?.start ?? 0;
-      start = Math.min(Math.max(start, previous + 0.8), end - 0.8);
-    }
-    groups.push({ members: [index], start });
-    spoken += counts[index];
-  });
-  groups[0].members.unshift(...leading);
-
-  const seconds = new Array<number>(shots.length).fill(0);
-  groups.forEach((group, position) => {
-    const span = (groups[position + 1]?.start ?? end) - group.start;
-    const weight = group.members.reduce((sum, index) => sum + shots[index].seconds, 0) || 1;
-    for (const index of group.members) seconds[index] = round2((shots[index].seconds / weight) * span);
-  });
-  return seconds;
-}
-
-/** Whole seconds Grok renders for a shot: enough to cover it, within Grok's range. */
-export function clipDuration(seconds: number): number {
-  return Math.min(CLIP_SECONDS_RANGE.max, Math.max(CLIP_SECONDS_RANGE.min, Math.ceil(seconds)));
-}
-
-/** Length of an audio file in seconds (ffprobe ships with ffmpeg in the worker image). */
-export function probeDuration(file: string): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    child.on("error", (error) => reject(new Error(`No se pudo ejecutar ffprobe: ${error.message}`)));
-    child.on("close", (code) => {
-      const value = Number.parseFloat(stdout.trim());
-      if (code === 0 && Number.isFinite(value)) resolve(value);
-      else reject(new Error(`ffprobe no pudo medir el audio (código ${code})`));
-    });
-  });
-}
-
-async function audioSeconds(audio: Uint8Array): Promise<number> {
-  const dir = await mkdtemp(path.join(tmpdir(), "video-narration-"));
-  try {
-    const file = path.join(dir, "narration.mp3");
-    await writeFile(file, audio);
-    return await probeDuration(file);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 }
 
 /** Runs the tasks with at most `limit` at a time. */
@@ -469,52 +460,7 @@ async function generateShotImage(projectId: string, plan: AnimatedPlan, index: n
   }
 }
 
-/**
- * Records the whole narration in one TTS call and finds where each shot cuts
- * on it (whisper word timings). Without any narration the shots keep their
- * planned length, scaled to the duration.
- */
-async function generateNarration(projectId: string, plan: AnimatedPlan): Promise<AnimatedPlan> {
-  const text = plan.shots
-    .map((shot) => toSpoken(shot.narration))
-    .filter(Boolean)
-    .join(" ");
-  let audio: Uint8Array | null = null;
-  let narration: AnimatedNarration;
-  if (!text) {
-    const duration = plan.shots.reduce((sum, shot) => sum + shot.seconds, 0);
-    narration = { duration, seconds: buildNarrationTimeline(plan.shots, [], duration - NARRATION_TAIL), words: [] };
-  } else {
-    audio = await synthesizeSpeech({
-      text,
-      voice: ANIMATED_VOICES[plan.voice] ?? ANIMATED_VOICES.femenina,
-      instructions: VOICE_INSTRUCTIONS,
-    });
-    const duration = await audioSeconds(audio);
-    const words = await transcribeWords({
-      audio,
-      filename: "narracion.mp3",
-      mimeType: "audio/mpeg",
-      language: "es",
-      prompt: text.slice(0, 700),
-    });
-    narration = { duration, seconds: buildNarrationTimeline(plan.shots, words, duration), words };
-  }
-  const next = { ...plan, narration };
-  await prisma.videoProject.update({
-    where: { id: projectId },
-    data: {
-      directPlan: next as unknown as Prisma.InputJsonValue,
-      narrationAudio: audio ? new Uint8Array(audio) : null,
-      narrationMimeType: audio ? "audio/mpeg" : null,
-      // The length comes from the narration, not from the form.
-      durationSeconds: Math.round(narration.seconds.reduce((sum, value) => sum + value, 0)),
-    },
-  });
-  return next;
-}
-
-/** The Grok clip of a shot, long enough to cover its time on the narration. */
+/** The Grok clip of a shot, speaking its own lines. */
 async function generateShotClip(projectId: string, plan: AnimatedPlan, index: number) {
   const where = { projectId_sceneIndex: { projectId, sceneIndex: index } };
   await prisma.videoClip.upsert({
@@ -524,9 +470,8 @@ async function generateShotClip(projectId: string, plan: AnimatedPlan, index: nu
   });
   try {
     const shot = plan.shots[index];
-    const seconds = plan.narration?.seconds[index] ?? shot.seconds;
-    const duration = clipDuration(seconds);
-    const prompt = buildShotClipPrompt(shot, duration);
+    const seconds = shotSeconds(shot);
+    const prompt = buildShotClipPrompt(plan, shot, seconds);
     await prisma.videoClip.update({ where, data: { prompt, seconds } });
 
     const frame = await prisma.videoFrame.findUnique({ where: frameKey(projectId, index, SHOT_POSITION) });
@@ -535,7 +480,7 @@ async function generateShotClip(projectId: string, plan: AnimatedPlan, index: nu
       prompt,
       frame: frame.data,
       frameMimeType: frame.mimeType ?? "image/webp",
-      duration,
+      duration: seconds,
       name: `${projectId}-toma-${index + 1}`,
     });
     return await prisma.videoClip.update({
@@ -557,13 +502,16 @@ export type AnimatedRunResult = "AWAITING_CHARACTERS" | "AWAITING_STORYBOARD" | 
 export async function runAnimatedVideo(projectId: string): Promise<AnimatedRunResult> {
   const project = await prisma.videoProject.findUniqueOrThrow({
     where: { id: projectId },
+    omit: { narrationAudio: true },
     include: { frames: { select: { sceneIndex: true, position: true, status: true } }, clips: { select: { sceneIndex: true, status: true } } },
   });
   if (project.mode !== "animado" || !project.directScript) throw new Error("No es un video animado");
   await prisma.videoProject.update({ where: { id: projectId }, data: { error: null } });
   try {
     let plan = project.directPlan as AnimatedPlan | null;
-    if (!plan?.shots?.length) {
+    // Plans from before the dialogue (narration only) are planned again.
+    if (!plan?.shots?.length || !plan.shots.every((shot) => Array.isArray(shot.lines))) {
+      if (plan?.shots?.length) await resetAnimatedVideo(projectId, { kind: "plan" });
       plan = await planAnimatedVideo({
         script: project.directScript,
         product: project.product,
@@ -573,6 +521,10 @@ export async function runAnimatedVideo(projectId: string): Promise<AnimatedRunRe
         where: { id: projectId },
         data: { directPlan: plan as unknown as Prisma.InputJsonValue },
       });
+      project.frames = [];
+      project.clips = [];
+      project.imageApprovedAt = null;
+      project.storyboardApprovedAt = null;
     }
     const current = plan;
     const ready = (position: string, index: number) =>
@@ -598,20 +550,22 @@ export async function runAnimatedVideo(projectId: string): Promise<AnimatedRunRe
     if (failedShot) throw new Error(`Falló la imagen de la toma ${failedShot.sceneIndex + 1}: ${failedShot.error ?? ""}`);
     if (!project.storyboardApprovedAt) return "AWAITING_STORYBOARD";
 
-    // 3. The narration, which sets where every shot cuts.
-    const timed = current.narration?.seconds?.length === current.shots.length ? current : await generateNarration(projectId, current);
-
-    // 4. The clip of every shot.
+    // 3. The clip of every shot, with its voices.
     const readyClips = new Set(project.clips.filter((clip) => clip.status === "READY").map((clip) => clip.sceneIndex));
     const missingClips = current.shots.map((_, index) => index).filter((index) => !readyClips.has(index));
     await inBatches(missingClips, CONCURRENCY, async (index) => {
-      await generateShotClip(projectId, timed, index);
+      await generateShotClip(projectId, current, index);
     });
     const clips = await prisma.videoClip.findMany({ where: { projectId }, select: { sceneIndex: true, status: true, error: true } });
     const failedClip = clips.find((clip) => clip.status !== "READY");
     if (failedClip) throw new Error(`Falló el clip de la toma ${failedClip.sceneIndex + 1}: ${failedClip.error ?? ""}`);
+    // The length comes from the dialogue, not from the form.
+    await prisma.videoProject.update({
+      where: { id: projectId },
+      data: { durationSeconds: current.shots.reduce((sum, shot) => sum + shotSeconds(shot), 0) },
+    });
 
-    // 5. Final video.
+    // 4. Final video.
     await prepareRender(projectId);
     const render = await renderVideo(projectId);
     if (render.status !== "READY") throw new Error(`No se pudo unir el video: ${render.error ?? ""}`);
@@ -626,8 +580,7 @@ export type AnimatedResetTarget =
   | { kind: "plan" }
   | { kind: "character"; index: number }
   | { kind: "shot-image"; index: number }
-  | { kind: "clip"; index: number }
-  | { kind: "narration" };
+  | { kind: "clip"; index: number };
 
 async function dropRender(projectId: string) {
   const render = await prisma.videoRender.findUnique({ where: { projectId } });
@@ -638,8 +591,8 @@ async function dropRender(projectId: string) {
 /**
  * Marks what has to be redone before a rerun. A new character design redoes
  * every shot image (they were drawn from it) and asks for both approvals
- * again; a new shot image redoes that shot's clip; a new clip or a new
- * narration keeps everything else.
+ * again; a new shot image redoes that shot's clip; a new clip keeps
+ * everything else.
  */
 export async function resetAnimatedVideo(projectId: string, target: AnimatedResetTarget) {
   if (target.kind === "plan") {
@@ -653,6 +606,7 @@ export async function resetAnimatedVideo(projectId: string, target: AnimatedRese
         storyboardApprovedAt: null,
         narrationAudio: null,
         narrationMimeType: null,
+        durationSeconds: null,
       },
     });
   }
@@ -669,17 +623,6 @@ export async function resetAnimatedVideo(projectId: string, target: AnimatedRese
   if (target.kind === "shot-image") {
     await prisma.videoFrame.deleteMany({ where: { projectId, position: SHOT_POSITION, sceneIndex: target.index } });
     await prisma.videoClip.deleteMany({ where: { projectId, sceneIndex: target.index } });
-  }
-  if (target.kind === "narration") {
-    // Clips already made are kept: the render trims them, or holds their last
-    // frame when a shot now runs longer.
-    const project = await prisma.videoProject.findUniqueOrThrow({ where: { id: projectId }, select: { directPlan: true } });
-    const plan = { ...((project.directPlan ?? {}) as unknown as AnimatedPlan) };
-    delete plan.narration;
-    await prisma.videoProject.update({
-      where: { id: projectId },
-      data: { directPlan: plan as unknown as Prisma.InputJsonValue, narrationAudio: null, narrationMimeType: null },
-    });
   }
   if (target.kind === "clip") {
     // Not PENDING: the panel reads PENDING as "generating" and would lock if

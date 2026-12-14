@@ -635,8 +635,8 @@ model VideoProject {
   // Animated videos (mode "animado", lib/video/animated.ts) stop twice: after
   // the character designs (imageApprovedAt) and after the storyboard images.
   storyboardApprovedAt DateTime?
-  // Animated videos: one continuous narration for the whole video (TTS, MP3).
-  // Its word timings (directPlan.narration) set where every shot cuts.
+  // Unused: a TTS narration animated videos had before their clips spoke
+  // their own dialogue (kept so the column is not dropped).
   narrationAudio       Bytes?
   narrationMimeType    String?
   createdAt   DateTime           @default(now())
@@ -708,8 +708,8 @@ model VideoClip {
   status       VideoClipStatus @default(PENDING)
   prompt       String?
   predictionId String?
-  // Animated videos: the shot's length on the narration timeline. audio and
-  // audioMimeType held a per-shot narration (first version) and are unused.
+  // Animated videos: the shot's length. audio and audioMimeType held a
+  // per-shot TTS narration (first version) and are unused.
   audio         Bytes?
   audioMimeType String?
   seconds       Float?
